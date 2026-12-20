@@ -1,0 +1,2 @@
+# AstraCore-Kernel-Lisa
+A S T R A C O R E ENGINEERED BEYOND LIMITS v1.0.0 · GENESIS · LISA
