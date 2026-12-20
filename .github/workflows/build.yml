@@ -56,9 +56,10 @@ jobs:
 
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
-      - name: Compile AstraCore
+            - name: Compile AstraCore
         run: |
           cd kernel
+          echo 'CFLAGS_trace.o += -I$(src)' >> kernel/sched/walt/Makefile
           set -o pipefail
           make -j$(nproc) \
             ARCH=arm64 \
