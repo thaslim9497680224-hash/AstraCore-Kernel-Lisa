@@ -1,4 +1,4 @@
-name: AstraCore Genesis Compatibility Build
+name: AstraCore Genesis Combined Build
 
 on:
   workflow_dispatch:
@@ -53,13 +53,36 @@ jobs:
           s = p.read_text()
           assert s.count(old) == 1
           p.write_text(s.replace(old, 'static int __maybe_unused wlan_hdd_state_ctrl_param_create(void)'))
+          # Keep private WLAN helpers distinct from core kernel APIs.
+          groups = {
+              'nl80211hdr_put': ('astra_wlan_nl80211hdr_put', [
+                  'drivers/staging/qca-wifi-host-cmn/utils/nlink/inc/wlan_nlink_srv.h',
+                  'drivers/staging/qca-wifi-host-cmn/utils/nlink/src/wlan_nlink_srv.c',
+              ]),
+              'ipa_is_ready': ('astra_wlan_ipa_is_ready', [
+                  'drivers/staging/qcacld-3.0/components/ipa/core/inc/wlan_ipa_main.h',
+                  'drivers/staging/qcacld-3.0/components/ipa/core/src/wlan_ipa_core.c',
+                  'drivers/staging/qcacld-3.0/components/ipa/core/src/wlan_ipa_main.c',
+                  'drivers/staging/qcacld-3.0/components/ipa/dispatcher/src/wlan_ipa_obj_mgmt_api.c',
+                  'drivers/staging/qcacld-3.0/components/ipa/dispatcher/src/wlan_ipa_ucfg_api.c',
+              ]),
+          }
+          import re
+          for old, (new, paths) in groups.items():
+              for path in paths:
+                  p = Path(path)
+                  data = p.read_text()
+                  data, count = re.subn(r'\b' + old + r'\b', new, data)
+                  assert count, f'Missing expected symbol in {path}'
+                  p.write_text(data)
+                  print(f'{path}: {count} replacements')
           PYFIX
 
       - name: Configure original-compatible driver linkage
         run: |
           cd kernel
           scripts/kconfig/merge_config.sh -m arch/arm64/configs/vendor/lahaina-qgki_defconfig arch/arm64/configs/vendor/debugfs.config arch/arm64/configs/vendor/xiaomi_QGKI.config arch/arm64/configs/vendor/lisa_QGKI.config
-          scripts/config --set-str LOCALVERSION '-AstraCore-v1.0.0-compat1' --disable LOCALVERSION_AUTO --enable CPU_FREQ_GOV_SCHEDUTIL --disable CPU_FREQ_DEFAULT_GOV_PERFORMANCE --enable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+          scripts/config --set-str LOCALVERSION '-AstraCore-v1.0.0-compat3' --disable LOCALVERSION_AUTO --enable CPU_FREQ_GOV_SCHEDUTIL --disable CPU_FREQ_DEFAULT_GOV_PERFORMANCE --enable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
           cat > port-linkage.config <<'CFG'
           CONFIG_MSM_BT_POWER=y
           CONFIG_BTFM_SLIM=y
@@ -89,7 +112,12 @@ jobs:
           while IFS='=' read -r key value; do
             scripts/config --enable "${key#CONFIG_}"
           done < port-linkage.config
+          scripts/config --enable CPU_IDLE_GOV_TEO
           make olddefconfig
+          grep -Fx 'CONFIG_CPU_IDLE_GOV_TEO=y' .config
+          for feature in SCHED_WALT ENERGY_MODEL CPU_IDLE CPU_FREQ_DEFAULT_GOV_SCHEDUTIL PSI UCLAMP_TASK ZRAM SUSPEND QCOM_SUBSYSTEM_SLEEP_STATS; do
+            grep -Fx "CONFIG_${feature}=y" .config || exit 1
+          done
           while IFS= read -r setting; do
             grep -Fx "$setting" .config || { echo "Unresolved driver setting: $setting"; exit 1; }
           done < port-linkage.config
@@ -112,10 +140,11 @@ jobs:
           test -s modules.builtin
           mkdir -p ../artifacts ../stage ../diagnostics
           release=$(make -s kernelrelease | tail -n 1)
-          test "$release" = '5.4.302-AstraCore-v1.0.0-compat1'
+          test "$release" = '5.4.302-AstraCore-v1.0.0-compat3'
           make modules_install INSTALL_MOD_PATH="$PWD/../stage" INSTALL_MOD_STRIP=1
           rm -f "../stage/lib/modules/$release/build" "../stage/lib/modules/$release/source"
           depmod -b "$PWD/../stage" -e -E Module.symvers "$release" > ../diagnostics/depmod.log 2>&1
+          if grep -Ei "unknown symbol|needs unknown symbol|disagrees about version" ../diagnostics/depmod.log; then exit 1; fi
           python3 - "$release" <<'PYCHECK'
           import pathlib, subprocess, sys
           release = sys.argv[1]
@@ -151,7 +180,17 @@ jobs:
           if failures:
               sys.exit(1)
           PYCHECK
+          python3 - <<'PYIMAGE'
+          import pathlib, struct
+          p = pathlib.Path('arch/arm64/boot/Image')
+          with p.open('rb') as f:
+              h = f.read(64)
+          assert h[56:60] == b'ARM\x64', 'Not an ARM64 Linux Image'
+          print('ARM64 Image header verified:', p.stat().st_size)
+          PYIMAGE
           cp arch/arm64/boot/Image ../artifacts/
+          cp port-linkage.config ../artifacts/
+          grep -E '^(CONFIG_(CPU_IDLE|CPU_FREQ|SCHED_WALT|ENERGY_MODEL|WQ_POWER|ZRAM|PSI|UCLAMP|QCOM.*SLEEP|SUSPEND)|# CONFIG_WQ_POWER)' .config > ../artifacts/power-config-audit.txt
           cp .config ../artifacts/kernel.config
           cp Module.symvers System.map modules.builtin modules.order ../artifacts/
           cp ../diagnostics/module-audit.tsv ../diagnostics/module-abi.txt ../diagnostics/depmod.log ../artifacts/
@@ -178,12 +217,13 @@ jobs:
           if [ -f kernel/build.log ]; then
             grep -nEi 'fatal error:|error:|undefined reference|Error [0-9]|No rule to make' kernel/build.log > diagnostics/errors.txt || true
           fi
+          if [ -f kernel/.config ]; then cp kernel/.config diagnostics/kernel.config; fi
           clang --version > diagnostics/compiler.txt 2>&1 || true
 
       - name: Upload compatibility build
         uses: actions/upload-artifact@v4
         with:
-          name: AstraCore-v1.0.0-Genesis-compat1
+          name: AstraCore-v1.0.0-Genesis-compat3
           path: artifacts/
           compression-level: 1
           if-no-files-found: error
