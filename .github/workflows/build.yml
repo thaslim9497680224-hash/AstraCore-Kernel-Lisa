@@ -1,0 +1,97 @@
+name: AstraCore Genesis Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex build-essential \
+            libssl-dev libelf-dev \
+            clang llvm lld \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi \
+            device-tree-compiler \
+            cpio lz4 zstd \
+            python3 git zip
+
+      - name: Download Lisa kernel source
+        run: |
+          git clone --depth=1 \
+            -b lineage-23.2 \
+            https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git \
+            kernel
+          cd kernel
+          git rev-parse HEAD
+
+      - name: Configure AstraCore
+        run: |
+          cd kernel
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+
+          scripts/kconfig/merge_config.sh -m \
+            arch/arm64/configs/vendor/lahaina-qgki_defconfig \
+            arch/arm64/configs/vendor/debugfs.config \
+            arch/arm64/configs/vendor/xiaomi_QGKI.config \
+            arch/arm64/configs/vendor/lisa_QGKI.config
+
+          scripts/config \
+            --set-str LOCALVERSION "-AstraCore-v1.0.0-dev" \
+            --disable LOCALVERSION_AUTO \
+            --enable CPU_FREQ_GOV_SCHEDUTIL \
+            --disable CPU_FREQ_DEFAULT_GOV_PERFORMANCE \
+            --enable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+      - name: Compile AstraCore
+        run: |
+          cd kernel
+          set -o pipefail
+          make -j$(nproc) \
+            ARCH=arm64 \
+            LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            TARGET_PRODUCT=lisa \
+            Image dtbs modules 2>&1 | tee build.log
+
+      - name: Validate build
+        run: |
+          cd kernel
+          test -s arch/arm64/boot/Image
+          test -s vmlinux
+          file vmlinux
+          mkdir -p ../artifacts
+          cp arch/arm64/boot/Image ../artifacts/
+          cp .config ../artifacts/kernel.config
+          cp Module.symvers ../artifacts/
+          git rev-parse HEAD > ../artifacts/source-commit.txt
+          find . -name '*.ko' -print0 | tar --null -T - -czf ../artifacts/modules.tar.gz
+          cd ../artifacts
+          sha256sum * > SHA256SUMS
+
+      - name: Upload build results
+        uses: actions/upload-artifact@v4
+        with:
+          name: AstraCore-v1.0.0-Genesis-dev
+          path: artifacts/
+
+      - name: Upload compilation log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AstraCore-Build-Log
+          path: kernel/build.log
