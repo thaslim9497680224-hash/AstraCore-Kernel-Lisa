@@ -33,12 +33,22 @@ jobs:
             kernel
           cd kernel
           git rev-parse HEAD
+          clang --version
+          make --version
 
-      - name: Apply WALT compiler fix
+      - name: Fix kernel trace include paths
         run: |
           cd kernel
-          test -f kernel/sched/walt/trace.h
-          echo 'CFLAGS_trace.o += -I$(src)' >> kernel/sched/walt/Makefile
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("scripts/Makefile.lib")
+          s = p.read_text()
+          old = '$(ccflags-y) $(CFLAGS_$(target-stem).o)'
+          new = old + ' -iquote $(srctree)/$(src)'
+          assert s.count(old) == 1, "Unexpected Makefile structure"
+          p.write_text(s.replace(old, new))
+          print("Global trace include fix applied")
+          PY
 
       - name: Configure AstraCore
         run: |
@@ -62,42 +72,96 @@ jobs:
 
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
+          test -s .config
+          grep CONFIG_LOCALVERSION .config
+
       - name: Compile AstraCore
         run: |
           cd kernel
           set -o pipefail
-          make -j$(nproc) \
+
+          make -k -j$(nproc) \
             ARCH=arm64 \
-            LLVM=1 LLVM_IAS=1 \
+            LLVM=1 \
+            LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             TARGET_PRODUCT=lisa \
             Image dtbs modules 2>&1 | tee build.log
 
-      - name: Validate build
+      - name: Collect compilation diagnostics
+        if: always()
+        run: |
+          mkdir -p diagnostics
+
+          if [ -d kernel ]; then
+            cd kernel
+
+            git rev-parse HEAD > ../diagnostics/source-commit.txt
+            git diff > ../diagnostics/source-changes.patch
+
+            if [ -f .config ]; then
+              cp .config ../diagnostics/kernel.config
+            fi
+
+            if [ -f build.log ]; then
+              cp build.log ../diagnostics/build.log
+
+              grep -nEi \
+                'fatal error:|error:|undefined reference|Error [0-9]|No rule to make' \
+                build.log > ../diagnostics/errors.txt || true
+            fi
+
+            cd ..
+          fi
+
+          clang --version > diagnostics/compiler.txt 2>&1 || true
+          free -h > diagnostics/memory.txt
+          df -h > diagnostics/storage.txt
+
+      - name: Validate kernel build
         run: |
           cd kernel
+
           test -s arch/arm64/boot/Image
           test -s vmlinux
+          test -s Module.symvers
+
           file vmlinux
+          llvm-readelf -h vmlinux
+
           mkdir -p ../artifacts
+
           cp arch/arm64/boot/Image ../artifacts/
           cp .config ../artifacts/kernel.config
           cp Module.symvers ../artifacts/
+
           git rev-parse HEAD > ../artifacts/source-commit.txt
-          find . -name '*.ko' -print0 | tar --null -T - -czf ../artifacts/modules.tar.gz
+          git diff > ../artifacts/source-changes.patch
+
+          find . -name '*.ko' -print0 | \
+            tar --null -T - -czf ../artifacts/modules.tar.gz
+
+          find arch/arm64/boot/dts -type f \
+            \( -name '*.dtb' -o -name '*.dtbo' \) \
+            -print0 | \
+            tar --null -T - -czf ../artifacts/device-trees.tar.gz
+
           cd ../artifacts
           sha256sum * > SHA256SUMS
+          sha256sum -c SHA256SUMS
 
-      - name: Upload build results
+      - name: Upload AstraCore build
         uses: actions/upload-artifact@v4
         with:
           name: AstraCore-v1.0.0-Genesis-dev
           path: artifacts/
+          compression-level: 1
 
-      - name: Upload compilation log
+      - name: Upload compilation diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: AstraCore-Build-Log
-          path: kernel/build.log
+          path: diagnostics/
+          compression-level: 9
