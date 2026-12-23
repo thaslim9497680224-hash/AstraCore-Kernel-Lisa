@@ -11,8 +11,13 @@ jobs:
       - name: Install read-only extraction tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y erofs-utils e2fsprogs file golang-go
-          GOBIN="$HOME/.local/bin" go install github.com/ssut/payload-dumper-go@v1.3.0
+          sudo apt-get install -y erofs-utils e2fsprogs file kmod curl
+          mkdir -p "$HOME/.local/bin"
+          curl -fL --retry 3 https://github.com/ssut/payload-dumper-go/releases/download/2.1.0/payload-dumper-go_2.1.0_linux_amd64.tar.gz -o /tmp/payload-tool.tar.gz
+          echo 'bbbb53a71955c69272afdef7bc7e83a1bb1770f453d0c21dcaf61a3ba0463c11  /tmp/payload-tool.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/payload-tool.tar.gz -C "$HOME/.local/bin" payload-dumper-go
+          rm /tmp/payload-tool.tar.gz
+          "$HOME/.local/bin/payload-dumper-go" -h
       - name: Download verified Lisa reference
         run: |
           set -euo pipefail
