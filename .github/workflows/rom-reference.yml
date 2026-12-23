@@ -1,0 +1,87 @@
+name: Genesis ROM reference inventory
+on:
+  workflow_dispatch:
+    inputs:
+      oxygen_url:
+        description: Optional direct HTTPS URL of exact OxygenOS port ZIP
+        required: false
+        type: string
+      oxygen_sha256:
+        description: SHA256 of OxygenOS ZIP (required if URL supplied)
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  inventory:
+    strategy:
+      fail-fast: false
+      matrix:
+        reference: [lineage, oxygen]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      REFERENCE: ${{ matrix.reference }}
+      OXYGEN_URL: ${{ inputs.oxygen_url }}
+      OXYGEN_SHA256: ${{ inputs.oxygen_sha256 }}
+    steps:
+      - name: Resolve official reference and check storage
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          df -h . | tee report/disk.txt
+          python3 - <<'PY'
+          import json, urllib.request, os, shutil, pathlib, re
+          p=pathlib.Path('report')
+          if os.environ['REFERENCE']=='lineage':
+              data=json.load(urllib.request.urlopen('https://download.lineageos.org/api/v2/devices/lisa/builds',timeout=60))
+              builds=data['response'] if isinstance(data,dict) else data
+              (p/'official-builds.json').write_text(json.dumps(builds,indent=2))
+              b=max(builds,key=lambda b:b['datetime'])
+              url=b['url']; sha=b['id']; size=int(b['size'])
+          else:
+              url=os.environ['OXYGEN_URL'].strip()
+              if not url:
+                  (p/'status.txt').write_text('OxygenOS package not supplied; comparison pending.')
+                  raise SystemExit(0)
+              sha=os.environ['OXYGEN_SHA256'].strip()
+              size=0
+          assert url.startswith('https://')
+          assert re.fullmatch('[0-9a-fA-F]{64}',sha), 'Expected SHA256 required'
+          assert shutil.disk_usage('.').free > max(size, 8*1024**3)+2*1024**3, 'Insufficient free disk'
+          pathlib.Path('download.json').write_text(json.dumps({'url':url,'sha256':sha,'size':size}))
+          (p/'expected-sha256.txt').write_text(sha)
+          PY
+      - name: Download verify and inventory without full extraction
+        run: |
+          set -euo pipefail
+          test -f download.json || exit 0
+          python3 - <<'PY'
+          import json, pathlib, urllib.request, hashlib, shutil, zipfile
+          d=json.loads(pathlib.Path('download.json').read_text())
+          p=pathlib.Path('report')
+          h=hashlib.sha256()
+          total=0
+          try:
+              with urllib.request.urlopen(d['url'],timeout=120) as r, open('rom.zip','wb') as f:
+                  while chunk:=r.read(4*1024*1024):
+                      if shutil.disk_usage('.').free < 2*1024**3: raise RuntimeError('Disk reserve reached')
+                      f.write(chunk); h.update(chunk); total+=len(chunk)
+              assert h.hexdigest().lower()==d['sha256'].lower(), 'Checksum mismatch'
+              if d['size']: assert total==d['size'], 'Size mismatch'
+              (p/'verified-sha256.txt').write_text(h.hexdigest())
+              with zipfile.ZipFile('rom.zip') as z:
+                  (p/'zip-inventory.json').write_text(json.dumps([{'name':i.filename,'size':i.file_size,'compressed':i.compress_size} for i in z.infolist()],indent=2))
+                  for name in ['META-INF/com/android/metadata','payload_properties.txt','android-info.txt']:
+                      if name in z.namelist() and z.getinfo(name).file_size<1024*1024:
+                          (p/pathlib.Path(name).name).write_bytes(z.read(name))
+              (p/'status.txt').write_text('Verified ZIP inventory complete; partition extraction not performed.')
+          finally:
+              pathlib.Path('rom.zip').unlink(missing_ok=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-rom-${{ matrix.reference }}-inventory
+          path: report/
+          if-no-files-found: error
