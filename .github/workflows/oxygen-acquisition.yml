@@ -1,0 +1,72 @@
+name: Genesis OxygenOS package acquisition
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha256:
+        description: Optional independently published SHA256
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+    steps:
+      - name: Download original Drive package
+        run: |
+          set -euo pipefail
+          mkdir -p work report
+          df -h . > report/disk-before.txt
+          python3 -c "import shutil; assert shutil.disk_usage('.').free > 25*1024**3"
+          python3 -m venv work/venv
+          work/venv/bin/pip install 'gdown==7.0.0'
+          work/venv/bin/gdown '18Z2F6p6NIQ_VEk8u_bsmW43k3aAhHhub' -O work/oxygen.zip &
+          pid=$!
+          while kill -0 "$pid" 2>/dev/null; do
+            if [ "$(df --output=avail -B1 . | tail -1)" -lt 10737418240 ]; then
+              kill "$pid" || true
+              wait "$pid" || true
+              exit 1
+            fi
+            sleep 2
+          done
+          wait "$pid"
+      - name: Validate archive and record identity evidence
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib,zipfile,hashlib,json,os,re
+          p=pathlib.Path('report')
+          f=pathlib.Path('work/oxygen.zip')
+          with f.open('rb') as stream:
+              digest=hashlib.file_digest(stream,'sha256').hexdigest()
+          (p/'sha256.txt').write_text(digest+'\n')
+          expected=os.environ['EXPECTED_SHA256'].strip().lower()
+          if expected:
+              assert re.fullmatch('[a-f0-9]{64}',expected) and digest==expected,'Checksum mismatch'
+          (p/'trust.txt').write_text('Independent checksum matched' if expected else 'Computed checksum only; independent authenticity not verified')
+          with zipfile.ZipFile(f) as z:
+              (p/'inventory.json').write_text(json.dumps([{'name':i.filename,'size':i.file_size} for i in z.infolist()],indent=2))
+              bad=z.testzip()
+              assert bad is None, f'Corrupt ZIP entry: {bad}'
+              for i in z.infolist():
+                  if i.file_size<1024*1024 and not i.is_dir() and (i.filename.endswith(('android-info.txt','build.prop','payload_properties.txt','metadata','.bat','.sh'))):
+                      name=hashlib.sha256(i.filename.encode()).hexdigest()[:12]
+                      (p/(name+'-metadata.txt')).write_bytes(z.read(i))
+          (p/'status.txt').write_text('ZIP CRC verified; exact device/build identity requires review of inventory and metadata.')
+          PY
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -rf work
+          mkdir -p report
+          df -h . > report/disk-after.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-oxygen-package-inventory
+          path: report/
+          retention-days: 30
