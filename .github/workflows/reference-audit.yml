@@ -1,0 +1,54 @@
+name: Genesis reference audit (no flashing)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract previous compatibility kit without executing it
+        run: |
+          python3 - <<'PY'
+          import re, base64, hashlib, zipfile, io, pathlib
+          s=pathlib.Path('.github/workflows/build.yml').read_text()
+          b=base64.b64decode(re.search(r"<<'KIT_BASE64'\n(.*?)\n\s*KIT_BASE64",s,re.S).group(1))
+          assert hashlib.sha256(b).hexdigest()=='cb44203b41a3c7fdb86a276f4d2281986506ba68a0a28239ad5f5bdbbc34dbcc'
+          z=zipfile.ZipFile(io.BytesIO(b))
+          for n in z.namelist():
+              assert pathlib.PurePosixPath(n).name==n
+          z.extractall('kit')
+          PY
+      - name: Compare upstream references
+        run: |
+          set -euo pipefail
+          mkdir -p audit
+          git init kernel
+          git -C kernel remote add origin https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git
+          git -C kernel fetch --depth=1 origin 7ede20c8692e0e0fc044754429e33cfd1d75c40d
+          git -C kernel checkout --detach FETCH_HEAD
+          git -C kernel rev-parse HEAD > audit/previous-source.txt
+          git ls-remote --heads https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git > audit/upstream-branches.txt
+          for p in kit/*.patch; do
+            grep -E '^diff --git|^\+\+\+ ' "$p" > "audit/$(basename "$p").paths" || true
+          done
+          for branch in lineage-23.2 lineage-24.0; do
+            git -C kernel fetch --depth=1 origin "refs/heads/$branch"
+            git -C kernel rev-parse FETCH_HEAD > "audit/$branch.commit"
+            for cfg in lahaina-qgki_defconfig debugfs.config xiaomi_QGKI.config lisa_QGKI.config; do
+              git -C kernel show "FETCH_HEAD:arch/arm64/configs/vendor/$cfg" > "audit/$branch.$cfg"
+            done
+          done
+          diff -u audit/lineage-23.2.lisa_QGKI.config audit/lineage-24.0.lisa_QGKI.config > audit/lisa-config.diff || test "$?" = 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-reference-audit
+          path: |
+            audit/
+            kit/*.patch
+            kit/build.sh
+            kit/kernel.config
+          if-no-files-found: error
