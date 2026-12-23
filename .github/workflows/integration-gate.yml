@@ -1,0 +1,82 @@
+name: Genesis integration compatibility gate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        area: [kernel, power, connectivity, sensors, audio-display, thermal, vendor-interface, system]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51344087937
+          name: genesis-native-reference-diagnostics
+          path: native
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51413301160
+          name: genesis-gemini-candidate-diagnostics
+          path: candidate
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51384340142
+          name: genesis-consolidated-comparison
+          path: comparison
+      - name: Compare actual build interfaces and reference evidence
+        env:
+          AREA: ${{ matrix.area }}
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import pathlib,os,json,difflib
+          area=os.environ['AREA']
+          def read(root,name):
+              p=list(pathlib.Path(root).rglob(name))
+              if len(p)!=1: raise SystemExit(f'Expected one {name} in {root}, found {len(p)}')
+              return p[0].read_text(errors='replace')
+          def symbols(root):
+              return {x[1]:x[0] for l in read(root,'Module.symvers').splitlines() if len(x:=l.split())>=2}
+          a,b=symbols('native'),symbols('candidate')
+          changed=sorted(k for k in a.keys()&b.keys() if a[k]!=b[k])
+          result={'area':area,'native_symbols':len(a),'candidate_symbols':len(b),'removed':sorted(a.keys()-b.keys()),'added':sorted(b.keys()-a.keys()),'crc_changed':changed,'physical_validation':False,'oxygen_module_abi_verified':False}
+          pathlib.Path('report/abi.json').write_text(json.dumps(result,indent=2))
+          for name in ['.config','module-vermagic.txt','module-inventory.txt']:
+              old,new=read('native',name),read('candidate',name)
+              pathlib.Path('report/'+name.lstrip('.')+'.diff').write_text(''.join(difflib.unified_diff(old.splitlines(True),new.splitlines(True),fromfile='native',tofile='candidate')))
+          key='kernel-firmware' if area=='kernel' else area
+          files=[p for p in pathlib.Path('comparison').rglob('*') if p.is_file() and key in str(p)]
+          if not files: raise SystemExit('Missing area evidence: '+key)
+          pathlib.Path('report/evidence.txt').write_text('\n'.join(str(p)+'\n'+p.read_text(errors='replace') for p in files))
+          print(json.dumps({k:v if not isinstance(v,list) else len(v) for k,v in result.items()}))
+          print('Native baseline retained; no candidate changes approved automatically.')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integration-${{ matrix.area }}
+          path: report/
+          retention-days: 30
+  consolidate:
+    needs: audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: integration-*
+          path: results
+      - run: |
+          test "$(find results -name abi.json | wc -l)" -eq 8
+          echo 'Static comparison only. No flash approval or physical validation.' > results/STATUS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-integration-gate
+          path: results/
+          retention-days: 30
