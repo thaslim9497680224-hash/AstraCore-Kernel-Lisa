@@ -1,0 +1,98 @@
+name: Genesis OxygenOS selective partition audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Install extraction tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils e2fsprogs file kmod android-sdk-libsparse-utils
+          mkdir -p work report
+          python3 -m venv work/venv
+          work/venv/bin/pip install 'gdown==7.0.0' 'lpunpack'
+          df -h . > report/disk-before.txt
+      - name: Download and verify identical archive
+        run: |
+          set -euo pipefail
+          python3 -c "import shutil; assert shutil.disk_usage('.').free > 45*1024**3"
+          work/venv/bin/gdown '18Z2F6p6NIQ_VEk8u_bsmW43k3aAhHhub' -O work/oxygen.zip
+          echo '49892f0ce7f1bac3cc50d7d1ce9a67a5c6f76c4324fb87d1224ff30ab5264355  work/oxygen.zip' | sha256sum -c -
+          python3 - <<'PY'
+          import zipfile,pathlib,shutil
+          with zipfile.ZipFile('work/oxygen.zip') as z:
+              for name in ['super','boot','vendor_boot','dtbo','modem','dsp','bluetooth']:
+                  with z.open('images/'+name+'.img') as src,open('work/'+name+'.img','wb') as dst:
+                      shutil.copyfileobj(src,dst,4*1024*1024)
+          PY
+          rm work/oxygen.zip
+          sha256sum work/*.img > report/partition-sha256.txt
+          file work/*.img > report/partition-types.txt
+      - name: Unpack dynamic partitions
+        run: |
+          set -euo pipefail
+          mkdir -p work/images
+          if [ "$(od -An -tx4 -N4 work/super.img | tr -d ' ')" = ed26ff3a ]; then
+            simg2img work/super.img work/super.raw
+            rm work/super.img
+          else
+            mv work/super.img work/super.raw
+          fi
+          work/venv/bin/lpunpack work/super.raw work/images
+          rm work/super.raw
+          ls -lh work/images > report/logical-partitions.txt
+          for p in vendor vendor_dlkm odm system system_ext product; do
+            if [ ! -e "work/images/$p.img" ] && [ -s "work/images/${p}_a.img" ]; then mv "work/images/${p}_a.img" "work/images/$p.img"; fi
+          done
+      - name: Inventory vendor files and collect text configuration
+        run: |
+          set -euo pipefail
+          mkdir -p work/mount report/config
+          for partition in vendor vendor_dlkm odm system system_ext product; do
+            image="work/images/$partition.img"
+            if [ ! -f "$image" ]; then echo "$partition absent" >> report/absent.txt; continue; fi
+            kind=$(blkid -p -s TYPE -o value "$image")
+            case "$kind" in
+              ext4) sudo mount -t ext4 -o loop,ro,noload "$image" work/mount ;;
+              erofs) sudo mount -t erofs -o loop,ro "$image" work/mount ;;
+              *) echo "Unsupported filesystem $kind" >&2; exit 1 ;;
+            esac
+            trap 'sudo umount work/mount || true' EXIT
+            sudo find work/mount -printf '%y %s %P\n' > "report/$partition-inventory.txt"
+            sudo find work/mount -type f \( -name '*.ko' -o -path '*/firmware/*' -o -path '*/hw/*' \) -exec sha256sum {} + > "report/$partition-hardware-sha256.txt"
+            sudo find work/mount -type f -name '*.ko' -exec sh -c 'for f do printf "%s " "$f"; modinfo -F vermagic "$f" || true; done' sh {} + > "report/$partition-vermagic.txt"
+            sudo python3 - "$partition" <<'PY'
+          import pathlib,sys,shutil
+          root=pathlib.Path('work/mount')
+          dest=pathlib.Path('report/config')/sys.argv[1]
+          for p in root.rglob('*'):
+              if p.is_symlink() or not p.is_file(): continue
+              rel=p.relative_to(root)
+              if (rel.parts[0]=='etc' or p.name=='build.prop') and p.suffix in {'.xml','.conf','.rc','.json','.prop','.txt','.cfg','.ini'} and p.stat().st_size<1024*1024:
+                  q=dest/rel
+                  q.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copyfile(p,q)
+          PY
+            sudo umount work/mount
+            trap - EXIT
+            rm "$image"
+          done
+          sudo chown -R "$(id -u):$(id -g)" report
+      - name: Cleanup
+        if: always()
+        run: |
+          if mountpoint -q work/mount; then sudo umount work/mount; fi
+          sudo rm -rf work
+          mkdir -p report
+          sudo chown -R "$(id -u):$(id -g)" report
+          df -h . > report/disk-after.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-oxygen-hardware-reference
+          path: report/
+          retention-days: 30
