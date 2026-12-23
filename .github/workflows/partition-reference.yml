@@ -1,0 +1,97 @@
+name: Genesis selective LineageOS partition audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Install read-only extraction tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils e2fsprogs file golang-go
+          GOBIN="$HOME/.local/bin" go install github.com/ssut/payload-dumper-go@v1.3.0
+      - name: Download verified Lisa reference
+        run: |
+          set -euo pipefail
+          mkdir -p report work
+          df -h . > report/disk-before.txt
+          python3 - <<'PY'
+          import json, urllib.request, pathlib, shutil, hashlib, zipfile
+          data=json.load(urllib.request.urlopen('https://download.lineageos.org/api/v2/devices/lisa/builds',timeout=60))
+          builds=data['response'] if isinstance(data,dict) else data
+          b=max(builds,key=lambda b:b['datetime'])
+          rom=next(x for x in b['files'] if x['filename'].endswith('-lisa-signed.zip'))
+          pathlib.Path('report/reference.json').write_text(json.dumps(b,indent=2))
+          assert shutil.disk_usage('.').free > int(rom['size'])+25*1024**3, 'Insufficient extraction space'
+          h=hashlib.sha256()
+          with urllib.request.urlopen(rom['url'],timeout=120) as r, open('work/rom.zip','wb') as f:
+              while chunk:=r.read(4*1024*1024):
+                  if shutil.disk_usage('.').free < 10*1024**3: raise RuntimeError('Disk reserve reached')
+                  h.update(chunk); f.write(chunk)
+          assert h.hexdigest().lower()==rom['sha256'].lower()
+          with zipfile.ZipFile('work/rom.zip') as z:
+              assert z.getinfo('payload.bin').file_size+10*1024**3 < shutil.disk_usage('.').free
+              with z.open('payload.bin') as src,open('work/payload.bin','wb') as dst:
+                  shutil.copyfileobj(src,dst,4*1024*1024)
+          pathlib.Path('work/rom.zip').unlink()
+          PY
+      - name: Extract hardware partitions
+        run: |
+          set -euo pipefail
+          "$HOME/.local/bin/payload-dumper-go" -l work/payload.bin | tee report/payload-list.txt
+          mkdir -p work/images
+          "$HOME/.local/bin/payload-dumper-go" -p boot,vendor_boot,dtbo,vendor,vendor_dlkm,odm -o work/images work/payload.bin
+          rm work/payload.bin
+          sha256sum work/images/* > report/partition-sha256.txt
+          file work/images/* > report/partition-types.txt
+      - name: Inventory vendor files and collect text configuration
+        run: |
+          set -euo pipefail
+          mkdir -p work/mount report/config
+          for partition in vendor vendor_dlkm odm; do
+            image="work/images/$partition.img"
+            test -f "$image"
+            kind=$(blkid -p -s TYPE -o value "$image")
+            case "$kind" in
+              ext4) sudo mount -t ext4 -o loop,ro,noload "$image" work/mount ;;
+              erofs) sudo mount -t erofs -o loop,ro "$image" work/mount ;;
+              *) echo "Unsupported filesystem $kind" >&2; exit 1 ;;
+            esac
+            trap 'sudo umount work/mount || true' EXIT
+            sudo find work/mount -printf '%y %s %P\n' > "report/$partition-inventory.txt"
+            sudo find work/mount -type f \( -name '*.ko' -o -path '*/firmware/*' -o -path '*/hw/*' \) -exec sha256sum {} + > "report/$partition-hardware-sha256.txt"
+            sudo find work/mount -type f -name '*.ko' -exec sh -c 'for f do printf "%s " "$f"; modinfo -F vermagic "$f" || true; done' sh {} + > "report/$partition-vermagic.txt"
+            sudo python3 - "$partition" <<'PY'
+          import pathlib,sys,shutil
+          root=pathlib.Path('work/mount')
+          dest=pathlib.Path('report/config')/sys.argv[1]
+          for p in root.rglob('*'):
+              if p.is_symlink() or not p.is_file(): continue
+              rel=p.relative_to(root)
+              if (rel.parts[0]=='etc' or p.name=='build.prop') and p.suffix in {'.xml','.conf','.rc','.json','.prop','.txt','.cfg','.ini'} and p.stat().st_size<1024*1024:
+                  q=dest/rel
+                  q.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copyfile(p,q)
+          PY
+            sudo umount work/mount
+            trap - EXIT
+            rm "$image"
+          done
+          sudo chown -R "$(id -u):$(id -g)" report
+      - name: Cleanup temporary images
+        if: always()
+        run: |
+          sudo umount work/mount 2>/dev/null || true
+          sudo rm -rf work
+          mkdir -p report
+          df -h . > report/disk-after.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-lineage-hardware-reference
+          path: report/
+          retention-days: 30
+          if-no-files-found: error
