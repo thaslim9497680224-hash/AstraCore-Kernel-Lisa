@@ -1,0 +1,83 @@
+name: Genesis parallel compatibility comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: genesis-compare
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        area: [power, thermal, connectivity, sensors, audio-display, kernel-firmware, vendor-interface, system]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51353947036
+          name: genesis-lineage-hardware-reference
+          path: lineage
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51357049861
+          name: genesis-oxygen-hardware-reference
+          path: oxygen
+      - name: Compare reference evidence
+        env:
+          AREA: ${{ matrix.area }}
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import pathlib,os,re,hashlib,json,difflib
+          area=os.environ['AREA']
+          patterns={'power':'power|perf|sched|task_profile|cgroup|boost|idle|battery|charger|memory|zram','thermal':'thermal|cooling|temperature','connectivity':'wifi|wlan|hostapd|supplicant|radio|modem|rmnet|bluetooth|nfc|ipa|gnss|gps','sensors':'sensor|fingerprint|goodix|fpc|proximity|camera|vibrat|haptic|aw8624|touch|light','audio-display':'audio|sound|display|composer|gralloc|media|brightness|panel|gpu','kernel-firmware':'vermagic|hardware-sha256|partition-sha256|modules|firmware|partition-types','vendor-interface':'vintf|manifest|compatibility_matrix|init|\.rc$|sepolicy','system':'build\.prop|sysconfig|permissions|framework|overlay|system_ext|product'}
+          rx=re.compile(patterns[area],re.I)
+          def collect(root):
+              return {str(p.relative_to(root)):p for p in root.rglob('*') if p.is_file() and rx.search(str(p.relative_to(root)))}
+          a,b=collect(pathlib.Path('lineage')),collect(pathlib.Path('oxygen'))
+          rows=[]
+          with open('report/differences.txt','w') as out:
+              for k in sorted(a.keys()|b.keys()):
+                  x=a[k].read_bytes() if k in a else None
+                  y=b[k].read_bytes() if k in b else None
+                  state='identical' if x==y else 'changed' if x is not None and y is not None else 'lineage-only' if x is not None else 'oxygen-only'
+                  rows.append({'path':k,'status':state,'lineage_sha256':hashlib.sha256(x).hexdigest() if x is not None else None,'oxygen_sha256':hashlib.sha256(y).hexdigest() if y is not None else None})
+                  if state=='changed' and len(x)+len(y)<2000000:
+                      out.write('\n'+''.join(difflib.unified_diff(x.decode('utf-8','replace').splitlines(True),y.decode('utf-8','replace').splitlines(True),fromfile='lineage/'+k,tofile='oxygen/'+k)))
+          pathlib.Path('report/inventory.json').write_text(json.dumps(rows,indent=2))
+          pathlib.Path('report/summary.json').write_text(json.dumps({'area':area,'lineage_files':len(a),'oxygen_files':len(b),'counts':{s:sum(r['status']==s for r in rows) for s in ['identical','changed','lineage-only','oxygen-only']},'limitations':'Path-based comparison only; missing or renamed files are not proof of missing hardware support. No binary ABI or runtime compatibility established.'},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comparison-${{ matrix.area }}
+          path: report/
+          retention-days: 30
+  consolidate:
+    needs: compare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: comparison-*
+          path: comparisons
+      - name: Consolidate summaries
+        run: |
+          python3 - <<'PY'
+          import pathlib,json
+          p=pathlib.Path('comparisons')
+          summaries=[json.loads(f.read_text()) for f in sorted(p.rglob('summary.json'))]
+          assert len(summaries)==8
+          pathlib.Path('comparison-summary.json').write_text(json.dumps(summaries,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-consolidated-comparison
+          path: |
+            comparison-summary.json
+            comparisons/
+          retention-days: 30
