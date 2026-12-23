@@ -1,6 +1,9 @@
 name: Genesis OxygenOS selective partition audit
 on:
   workflow_dispatch:
+concurrency:
+  group: oxygen-partition-audit
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -14,7 +17,10 @@ jobs:
           sudo apt-get install -y erofs-utils e2fsprogs file kmod android-sdk-libsparse-utils
           mkdir -p work report
           python3 -m venv work/venv
-          work/venv/bin/pip install 'gdown==7.0.0' 'lpunpack'
+          work/venv/bin/pip install 'gdown==7.0.0'
+          git clone --depth 1 https://github.com/unix3dgforce/lpunpack.git work/lpunpack
+          git -C work/lpunpack rev-parse HEAD > report/lpunpack-source.txt
+          work/venv/bin/python work/lpunpack/lpunpack.py --help
           df -h . > report/disk-before.txt
       - name: Download and verify identical archive
         run: |
@@ -42,7 +48,7 @@ jobs:
           else
             mv work/super.img work/super.raw
           fi
-          work/venv/bin/lpunpack work/super.raw work/images
+          work/venv/bin/python work/lpunpack/lpunpack.py work/super.raw work/images
           rm work/super.raw
           ls -lh work/images > report/logical-partitions.txt
           for p in vendor vendor_dlkm odm system system_ext product; do
