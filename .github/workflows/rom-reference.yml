@@ -38,11 +38,12 @@ jobs:
               builds=data['response'] if isinstance(data,dict) else data
               (p/'official-builds.json').write_text(json.dumps(builds,indent=2))
               b=max(builds,key=lambda b:b['datetime'])
-              url=b['url']; sha=b['id']; size=int(b['size'])
+              rom=next(x for x in b['files'] if x['filename'].endswith('-lisa-signed.zip'))
+              url=rom['url']; sha=rom['sha256']; size=int(rom['size'])
           else:
               url=os.environ['OXYGEN_URL'].strip()
-              if not url:
-                  (p/'status.txt').write_text('OxygenOS package not supplied; comparison pending.')
+              if not url or 't.me/' in url:
+                  (p/'status.txt').write_text('Direct OxygenOS ZIP URL not supplied; comparison pending.')
                   raise SystemExit(0)
               sha=os.environ['OXYGEN_SHA256'].strip()
               size=0
@@ -84,4 +85,5 @@ jobs:
         with:
           name: genesis-rom-${{ matrix.reference }}-inventory
           path: report/
+          retention-days: 14
           if-no-files-found: error
