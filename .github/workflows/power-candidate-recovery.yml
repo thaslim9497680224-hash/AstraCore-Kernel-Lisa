@@ -26,11 +26,12 @@ jobs:
         run: |
           mkdir -p report
           python3 - <<'PY'
-          import pathlib as P,json,os,urllib.request,urllib.error,xml.etree.ElementTree as E,difflib,re
+          import pathlib as P,json,os,urllib.request,urllib.error,xml.etree.ElementTree as E,difflib,re,time
           for p in P.Path('previous').glob('*'):
               if p.is_file():
                   print(p.name, p.read_text(errors='replace')[:3000].replace(os.environ['GEMINI_API_KEY'],'[REDACTED]'))
           count=0
+          errors=0
           for name in ('powerhint.xml','perfconfigstore.xml'):
               p=P.Path('evidence')/name
               if not p.exists(): continue
@@ -56,10 +57,12 @@ jobs:
                       (P.Path('report')/(name+'.diff')).write_text(''.join(difflib.unified_diff(original.splitlines(True),candidate.splitlines(True))))
                       count+=1
               except Exception as e:
+                  errors+=1
                   print(name,type(e).__name__,str(e)[:200])
                   (P.Path('report')/(name+'.error')).write_text(type(e).__name__+': '+str(e))
           print('Candidates:',count,'Flash approved: false')
-          (P.Path('report')/'STATUS.json').write_text(json.dumps({'candidates':count,'flash_approved':False}))
+          (P.Path('report')/'STATUS.json').write_text(json.dumps({'candidates':count,'flash_approved':False,'errors':errors}))
+          if errors: raise SystemExit('Candidate generation incomplete')
           PY
       - uses: actions/upload-artifact@v4
         if: always()
