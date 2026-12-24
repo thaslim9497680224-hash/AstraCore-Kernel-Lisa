@@ -1,91 +1,32 @@
 name: Genesis consolidated kernel integration preparation
 on:
   workflow_dispatch:
+    inputs:
+      mirror_url:
+        description: 'Optional HTTPS mirror of the exact original ROM ZIP'
+        required: false
+        type: string
 permissions:
   contents: read
   actions: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    steps:
-      - name: Install tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison flex build-essential libssl-dev libelf-dev clang llvm lld gcc-aarch64-linux-gnu device-tree-compiler cpio lz4 zstd python3 git kmod
-      - name: Fetch exact Android 16 source
-        run: |
-          git init kernel
-          git -C kernel remote add origin https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git
-          git -C kernel fetch --depth=1 origin 7ede20c8692e0e0fc044754429e33cfd1d75c40d
-          git -C kernel checkout --detach FETCH_HEAD
-      - name: Configure native Lisa kernel
-        run: |
-          set -euo pipefail
-          mkdir -p out
-          args=(O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 TARGET_PRODUCT=lisa)
-          make -C kernel "${args[@]}" vendor/lahaina-qgki_defconfig vendor/debugfs.config vendor/xiaomi_QGKI.config vendor/lisa_QGKI.config
-          make -C kernel "${args[@]}" olddefconfig
-          for key in MODVERSIONS SCHED_WALT CPU_IDLE SUSPEND CFI_CLANG; do
-            grep -Fx "CONFIG_$key=y" out/.config
-          done
-          grep -Fx 'CONFIG_QCA_CLD_WLAN=m' out/.config
-          grep -Fx 'CONFIG_FINGERPRINT_FPC_TEE=m' out/.config
-          grep -Fx 'CONFIG_INPUT_AW8624_HAPTIC=y' out/.config
-          clang --version > out/compiler.txt
-          git -C kernel rev-parse HEAD > out/source.txt
-      - name: Compile native reference and modules
-        run: |
-          set -euo pipefail
-          make -C kernel O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 TARGET_PRODUCT=lisa -j"$(nproc)" Image dtbs modules 2>&1 | tee out/build.log
-          find out -name '*.ko' -print | sort > out/module-inventory.txt
-          while IFS= read -r module; do
-            printf '%s ' "$module"
-            modinfo -F vermagic "$module"
-          done < out/module-inventory.txt > out/module-vermagic.txt
-          test -s out/Module.symvers
-          test -s out/arch/arm64/boot/Image
-      - name: Preserve compiled kernel and module evidence
-        run: |
-          mkdir -p release
-          cp out/arch/arm64/boot/Image release/
-          cp out/Module.symvers release/
-          cp out/.config release/kernel.config
-          git -C kernel rev-parse HEAD > release/source.txt
-          (cd release && sha256sum Image Module.symvers kernel.config source.txt > SHA256SUMS.txt)
-          echo 'UNTESTED kernel binary; not a boot image; do not flash' > release/STATUS.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: genesis-native-kernel-binary
-          path: release/
-          retention-days: 14
-      - name: Upload reference diagnostics only
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: genesis-integration-build-diagnostics
-          include-hidden-files: true
-          path: |
-            out/.config
-            out/build.log
-            out/compiler.txt
-            out/source.txt
-            out/Module.symvers
-            out/modules.order
-            out/module-inventory.txt
-            out/module-vermagic.txt
-          if-no-files-found: warn
   oxygen-boot:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - name: Retrieve and verify original OxygenOS package
+        env:
+          MIRROR_URL: ${{ inputs.mirror_url }}
         run: |
           set -euo pipefail
           python3 -m venv venv
           venv/bin/pip install gdown==7.0.0
           mkdir -p work report
-          venv/bin/gdown 18Z2F6p6NIQ_VEk8u_bsmW43k3aAhHhub -O work/oxygen.zip
+          if [ -n "$MIRROR_URL" ]; then
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 3000 --output work/oxygen.zip -- "$MIRROR_URL"
+          else
+            venv/bin/gdown 18Z2F6p6NIQ_VEk8u_bsmW43k3aAhHhub -O work/oxygen.zip
+          fi
           echo '49892f0ce7f1bac3cc50d7d1ce9a67a5c6f76c4324fb87d1224ff30ab5264355  work/oxygen.zip' | sha256sum -c -
           python3 - <<'PY'
           import zipfile,pathlib,struct,json,hashlib
@@ -112,12 +53,14 @@ jobs:
           path: report/
           retention-days: 14
   integration:
-    needs: [build, oxygen-boot]
+    needs: [oxygen-boot]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: genesis-native-kernel-binary
+          github-token: ${{ github.token }}
+          run-id: 51437387957
           path: kernel
       - uses: actions/download-artifact@v4
         with:
