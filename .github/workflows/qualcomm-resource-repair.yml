@@ -1,0 +1,52 @@
+name: Genesis Qualcomm resource repair
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-oxygen-module-abi
+          github-token: ${{ github.token }}
+          run-id: 51565077309
+          path: oxygen
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-existing-kernel-power-evidence
+          github-token: ${{ github.token }}
+          run-id: 51594320719
+          path: evidence
+      - name: Stage candidate and preserve rollback
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import pathlib as P, re,json,hashlib,difflib,xml.etree.ElementTree as E
+          root=P.Path('oxygen'); out=P.Path('report')
+          p=P.Path('evidence/powerhint.xml')
+          original=p.read_text()
+          mapping={'41820000':'4183C000','41808000':'41834000','4180C000':'41838000','4300C000':'43034000','43004000':'43020000','43008000':'43024000'}
+          files=[p for p in root.rglob('*.xml') if p.name in ('commonresourceconfigs.xml','targetresourceconfigs.xml','targetconfig.xml')]
+          evidence={}
+          for p in files:
+              lines=p.read_text(errors='replace').splitlines()
+              evidence[str(p)]=[{'line':i+1,'context':'\n'.join(lines[max(0,i-3):i+4])} for i,l in enumerate(lines) if any(x.lower() in l.lower() for x in list(mapping)+list(mapping.values())) or 'yupik' in l.lower()]
+          (out/'resource-evidence.json').write_text(json.dumps(evidence,indent=2))
+          counts={a:len(re.findall(r'0x'+a+r'\b',original,re.I)) for a in mapping}
+          if not files or not all(counts.values()): raise SystemExit('Missing source evidence or expected identifiers')
+          candidate=re.sub(r'0x([0-9a-fA-F]{8})\b',lambda m:'0x'+mapping[m[1].upper()] if m[1].upper() in mapping else m[0],original)
+          E.fromstring(original); E.fromstring(candidate)
+          (out/'powerhint.xml.original').write_text(original)
+          (out/'powerhint.xml.candidate').write_text(candidate)
+          (out/'powerhint.diff').write_text(''.join(difflib.unified_diff(original.splitlines(True),candidate.splitlines(True),fromfile='original',tofile='candidate')))
+          (out/'STATUS.json').write_text(json.dumps({'counts':counts,'total':sum(counts.values()),'original_sha256':hashlib.sha256(original.encode()).hexdigest(),'candidate_sha256':hashlib.sha256(candidate.encode()).hexdigest(),'kernel_nodes_verified':False,'flash_approved':False,'manual_resource_mapping_review_required':True},indent=2))
+          print('Candidate substitutions:',sum(counts.values()),'NOT FLASH APPROVED')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-qualcomm-resource-candidate
+          path: report
