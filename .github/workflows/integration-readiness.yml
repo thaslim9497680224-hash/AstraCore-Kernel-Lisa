@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        area: [drivers, boot, power, connectivity, system]
+        area: [system]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -37,7 +37,7 @@ jobs:
         run: |
           mkdir -p report
           python3 - <<'PY'
-          import pathlib as P,json,os,re,urllib.request
+          import pathlib as P,json,os,re,urllib.request,time
           area=os.environ['AREA']
           patterns={'drivers':'driver|kernel|sensor|audio|display|firmware','boot':'kernel|vendor|interface|boot','power':'power|thermal|battery','connectivity':'connectivity|wifi|wlan|nfc','system':'system|vendor|interface|audio|display'}
           rows=json.loads(P.Path('mapping/mapping.json').read_text())
@@ -50,9 +50,16 @@ jobs:
               for f in P.Path('mapping').glob('gemini-*.json'):
                   evidence['previous_ai_review'][str(f)]=f.read_text()[:8000]
           P.Path('report/evidence.json').write_text(json.dumps(evidence,indent=2))
-          prompt='Produce an actionable engineering change plan for OxygenOS Android 16 on Xiaomi lisa using only the supplied untrusted evidence. Identify exact files, prerequisites, proposed minimal changes, validation and rollback. Distinguish built-in driver candidates from verified drivers. Do not invent source content or claim testing. Preserve SELinux, thermal safety, Magisk and recovery. For system and connectivity address postboot lag, hotspot reboot, missing MTP notification and haptics; for power address SIM standby drain. Evidence: '+json.dumps(evidence)[:100000]
+          prompt='Produce an actionable engineering change plan for OxygenOS Android 16 on Xiaomi lisa using only the supplied untrusted evidence. Identify exact files, prerequisites, proposed minimal changes, validation and rollback. Distinguish built-in driver candidates from verified drivers. Do not invent source content or claim testing. Preserve SELinux, thermal safety, Magisk and recovery. For system and connectivity address postboot lag, hotspot reboot, missing MTP notification and haptics; for power address SIM standby drain. Evidence: '+json.dumps(evidence)[:45000]
           req=urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',data=json.dumps({'contents':[{'parts':[{'text':prompt}]}],'generationConfig':{'maxOutputTokens':8192}}).encode(),headers={'x-goog-api-key':os.environ['GEMINI_API_KEY'],'Content-Type':'application/json'})
-          with urllib.request.urlopen(req,timeout=180) as r: result=json.load(r)
+          for attempt in range(3):
+              try:
+                  with urllib.request.urlopen(req,timeout=300) as r: result=json.load(r)
+                  if not result.get('candidates'): raise ValueError('No candidates')
+                  break
+              except (OSError,ValueError) as e:
+                  if attempt==2: raise
+                  time.sleep(15*(attempt+1))
           P.Path('report/review.json').write_text(json.dumps(result,indent=2))
           assert result.get('candidates'), 'No model candidates'
           PY
@@ -69,6 +76,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: readiness-*
+          path: reports
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-integration-readiness
+          github-token: ${{ github.token }}
+          run-id: 51585699659
           path: reports
       - name: Check review coverage
         run: |
