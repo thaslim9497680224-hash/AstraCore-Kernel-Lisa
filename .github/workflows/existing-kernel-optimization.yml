@@ -1,0 +1,58 @@
+name: Genesis existing kernel power optimization
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-existing-kernel-power-evidence
+          github-token: ${{ github.token }}
+          run-id: 51594320719
+          path: evidence
+      - name: Generate reversible candidates
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import pathlib as P,json,urllib.request,xml.etree.ElementTree as E,hashlib
+          root=P.Path('evidence')
+          report=P.Path('report')
+          context='\n'.join(str(p)+'\n'+p.read_text(errors='replace')[:12000] for p in root.rglob('*') if p.is_file() and 'power' in str(p).lower())[:65000]
+          count=0
+          for name in ('powerhint.xml','perfconfigstore.xml','task_profiles.json'):
+              p=root/name
+              if not p.is_file(): continue
+              original=p.read_text()
+              prompt='Return JSON object with replacement (complete file or null), rationale and evidence. Propose only minimal existing-resource power efficiency tuning justified by supplied comparison. Never change resource IDs, thermal, charging, security, freezer, modem, CPU limits or service availability. If evidence insufficient return null. Original file:\n'+original+'\nComparison:\n'+context
+              req=urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',data=json.dumps({'contents':[{'parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json','maxOutputTokens':16384}}).encode(),headers={'x-goog-api-key':os.environ['GEMINI_API_KEY'],'Content-Type':'application/json'})
+              try:
+                  with urllib.request.urlopen(req,timeout=300) as r: data=json.load(r)
+                  result=json.loads(data['candidates'][0]['content']['parts'][0]['text'])
+                  replacement=result.get('replacement')
+                  (report/(name+'.review.json')).write_text(json.dumps(result,indent=2))
+                  if not isinstance(replacement,str) or replacement==original: continue
+                  if name.endswith('.xml'):
+                      E.fromstring(replacement)
+                  else: json.loads(replacement)
+                  import re
+                  if sorted(re.findall(r'0x[0-9a-fA-F]+',original))!=sorted(re.findall(r'0x[0-9a-fA-F]+',replacement)): raise ValueError('Resource identifiers changed')
+                  for folder,value in [('original',original),('candidate',replacement)]:
+                      d=report/folder
+                      d.mkdir(exist_ok=True)
+                      (d/name).write_text(value)
+                  count+=1
+              except Exception as e:
+                  (report/(name+'.error.txt')).write_text(str(e))
+          (report/'STATUS.json').write_text(json.dumps({'candidate_count':count,'flash_approved':False,'semantic_validation_pending':True,'original_kernel_retained':True},indent=2))
+          print('Staged candidates:',count,'; flash approved: false')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-existing-kernel-power-candidates-UNTESTED
+          path: report
