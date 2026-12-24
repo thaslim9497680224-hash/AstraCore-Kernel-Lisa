@@ -42,6 +42,9 @@ jobs:
                   req=urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',data=json.dumps({'contents':[{'parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json','maxOutputTokens':4096}}).encode(),headers={'x-goog-api-key':os.environ['GEMINI_API_KEY'],'Content-Type':'application/json'})
                   with urllib.request.urlopen(req,timeout=300) as r: data=json.load(r)
                   result=json.loads(data['candidates'][0]['content']['parts'][0]['text'])
+                  if isinstance(result,list):
+                      result=result[0] if len(result)==1 and isinstance(result[0],dict) and 'edits' in result[0] else {'edits':result}
+                  if not isinstance(result,dict): raise ValueError('Unexpected response structure')
                   (P.Path('report')/(name+'.json')).write_text(json.dumps(result,indent=2))
                   candidate=original
                   for edit in result.get('edits',[])[:5]:
