@@ -1,0 +1,77 @@
+name: Genesis boot candidate assembly and online validation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  assemble:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-native-kernel-binary
+          github-token: ${{ github.token }}
+          run-id: 51437387957
+          path: kernel
+      - name: Assemble isolated candidate and validate structure
+        run: |
+          set -euo pipefail
+          (cd kernel && sha256sum -c SHA256SUMS.txt)
+          python3 -m venv venv
+          venv/bin/pip install gdown==7.0.0
+          mkdir -p work report candidate
+          venv/bin/gdown 10iaVaNts6CZs5Gau4gKPfNT9cqtVIqtn -O work/oxygen.zip
+          echo 'bea3535c40d7f5783703a74ee301d4b37000f6ac9c4aad6f4b6f21b101f64732  work/oxygen.zip' | sha256sum -c -
+          python3 - <<'PY'
+          import pathlib as p, zipfile, struct, hashlib, json
+          report={'flash_approved':False,'oxygen_module_abi_verified':False,'physical_validation':False}
+          align=lambda n:(n+4095)//4096*4096
+          with zipfile.ZipFile('work/oxygen.zip') as z:
+              boot=z.read('Oxygen/boot.img')
+              for name in ('vendor_boot','dtbo'):
+                  data=z.read('Oxygen/'+name+'.img')
+                  report[name+'_sha256']=hashlib.sha256(data).hexdigest()
+          assert boot[:8]==b'ANDROID!'
+          ks,rs=struct.unpack_from('<II',boot,8)
+          assert struct.unpack_from('<I',boot,40)[0]==3
+          old=boot[4096:4096+ks]
+          new=p.Path('kernel/Image').read_bytes()
+          report.update(original_kernel_bytes=ks,candidate_kernel_bytes=len(new),original_prefix=old[:16].hex(),original_arm64_magic=old[56:60].hex(),candidate_arm64_magic=new[56:60].hex(),original_avb_footer=boot[-64:-60]==b'AVBf')
+          # Do not replace compressed or appended-DTB kernels without format-specific handling.
+          raw=lambda b:len(b)>=64 and b[56:60]==b'ARM\x64'
+          if raw(old) and raw(new) and struct.unpack_from('<Q',old,16)[0]==len(old) and not report['original_avb_footer']:
+              start=4096+align(ks)
+              ramdisk=boot[start:start+rs]
+              assert len(ramdisk)==rs
+              tail=boot[start+align(rs):]
+              if any(tail):
+                  report['blocker']='Nonzero trailing boot data requires preservation analysis'
+              else:
+                  header=bytearray(boot[:4096])
+                  struct.pack_into('<I',header,8,len(new))
+                  pad=lambda b:b+bytes(align(len(b))-len(b))
+                  out=bytes(header)+pad(new)+pad(ramdisk)
+                  assert len(out)<=len(boot)
+                  assert out[4096+align(len(new)):4096+align(len(new))+rs]==ramdisk
+                  p.Path('candidate/boot.UNTESTED.img').write_bytes(out)
+                  report['candidate_sha256']=hashlib.sha256(out).hexdigest()
+                  report['structural_validation']=True
+          else:
+              report['blocker']='Original kernel encoding, appended data or AVB requires format-specific integration'
+          p.Path('report/validation.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Cleanup
+        if: always()
+        run: rm -rf work venv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-boot-validation-report
+          path: report/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-boot-UNTESTED
+          path: candidate/
+          if-no-files-found: ignore
