@@ -20,7 +20,7 @@ jobs:
         run: |
           mkdir -p report
           python3 - <<'PY'
-          import pathlib as P,json,urllib.request,xml.etree.ElementTree as E,hashlib
+          import os,pathlib as P,json,urllib.request,xml.etree.ElementTree as E,hashlib
           root=P.Path('evidence')
           report=P.Path('report')
           context='\n'.join(str(p)+'\n'+p.read_text(errors='replace')[:12000] for p in root.rglob('*') if p.is_file() and 'power' in str(p).lower())[:65000]
