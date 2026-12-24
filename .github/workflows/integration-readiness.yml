@@ -1,0 +1,82 @@
+name: Genesis parallel integration readiness
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        area: [drivers, boot, power, connectivity, system]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-driver-integration-mapping
+          github-token: ${{ github.token }}
+          run-id: 51581484125
+          path: mapping
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-oxygen-module-abi
+          github-token: ${{ github.token }}
+          run-id: 51565077309
+          path: oxygen
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-consolidated-comparison
+          github-token: ${{ github.token }}
+          run-id: 51384340142
+          path: comparison
+      - name: Extract actionable evidence
+        env:
+          AREA: ${{ matrix.area }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import pathlib as P,json,os,re,urllib.request
+          area=os.environ['AREA']
+          patterns={'drivers':'driver|kernel|sensor|audio|display|firmware','boot':'kernel|vendor|interface|boot','power':'power|thermal|battery','connectivity':'connectivity|wifi|wlan|nfc','system':'system|vendor|interface|audio|display'}
+          rows=json.loads(P.Path('mapping/mapping.json').read_text())
+          unresolved=[r for r in rows if not any(c['value']=='y' for c in r['source_candidates'])]
+          evidence={'area':area,'unresolved':unresolved if area in ('drivers','boot') else [],'comparison':{},'previous_ai_review':{}}
+          for f in P.Path('comparison').rglob('*'):
+              if f.is_file() and re.search(patterns[area],str(f),re.I):
+                  evidence['comparison'][str(f)]=f.read_text(errors='replace')[:12000]
+          if area=='drivers':
+              for f in P.Path('mapping').glob('gemini-*.json'):
+                  evidence['previous_ai_review'][str(f)]=f.read_text()[:8000]
+          P.Path('report/evidence.json').write_text(json.dumps(evidence,indent=2))
+          prompt='Produce an actionable engineering change plan for OxygenOS Android 16 on Xiaomi lisa using only the supplied untrusted evidence. Identify exact files, prerequisites, proposed minimal changes, validation and rollback. Distinguish built-in driver candidates from verified drivers. Do not invent source content or claim testing. Preserve SELinux, thermal safety, Magisk and recovery. For system and connectivity address postboot lag, hotspot reboot, missing MTP notification and haptics; for power address SIM standby drain. Evidence: '+json.dumps(evidence)[:100000]
+          req=urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',data=json.dumps({'contents':[{'parts':[{'text':prompt}]}],'generationConfig':{'maxOutputTokens':8192}}).encode(),headers={'x-goog-api-key':os.environ['GEMINI_API_KEY'],'Content-Type':'application/json'})
+          with urllib.request.urlopen(req,timeout=180) as r: result=json.load(r)
+          P.Path('report/review.json').write_text(json.dumps(result,indent=2))
+          assert result.get('candidates'), 'No model candidates'
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: readiness-${{ matrix.area }}
+          path: report/
+          retention-days: 14
+  consolidate:
+    needs: review
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: readiness-*
+          path: reports
+      - name: Check review coverage
+        run: |
+          find reports -name review.json
+          test "$(find reports -name review.json | wc -l)" -eq 5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-integration-readiness
+          path: reports/
+          retention-days: 14
