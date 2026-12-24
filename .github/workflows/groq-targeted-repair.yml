@@ -1,0 +1,66 @@
+name: Genesis targeted power repair
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-existing-kernel-power-evidence
+          github-token: ${{ github.token }}
+          run-id: 51594320719
+          path: evidence
+      - run: pip install groq==1.7.0
+      - name: Review exact differences and stage numeric candidates
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import pathlib as P,json,re,time,difflib,hashlib,xml.etree.ElementTree as ET
+          from groq import Groq
+          client=Groq(timeout=90,max_retries=3)
+          root=P.Path('evidence'); out=P.Path('report')
+          diff=next(p for p in root.rglob('differences.txt') if 'comparison-power' in str(p)).read_text()
+          hunks=re.split(r'(?=^@@ )',diff,flags=re.M)
+          count=0
+          for name in ('powerhint.xml','perfconfigstore.xml','task_profiles.json'):
+              original=(root/name).read_text()
+              # Select reference hunks by actual overlapping source lines.
+              lines=set(original.splitlines())
+              selected=[h for h in hunks if any(l[1:] in lines for l in h.splitlines() if l.startswith('+') and len(l.strip())>20)]
+              context='\n'.join(selected)[:16000]
+              prompt='Analyze these actual reference diff hunks for '+name+'. Explain which differences could affect power, what evidence is missing, and whether a safe reversible numeric-only edit is justified. Do not change resource IDs, CPU limits, thermal, modem, freezer, security or services. Return JSON object with analysis string and edits array of old,new,reason strings. No edits if evidence insufficient. Exact diff:\n'+context
+              response=client.chat.completions.create(model='openai/gpt-oss-120b',messages=[{'role':'user','content':prompt}],response_format={'type':'json_object'},max_completion_tokens=1800)
+              raw=response.choices[0].message.content
+              (out/(name+'.review.json')).write_text(raw)
+              result=json.loads(raw)
+              candidate=original
+              for e in result.get('edits',[]):
+                  a,b=e['old'],e['new']
+                  if not a or a==b or candidate.count(a)!=1 or '\n' in a or '\n' in b: continue
+                  if re.sub(r'(?<![\w])\d+(?![\w])','#',a)!=re.sub(r'(?<![\w])\d+(?![\w])','#',b): continue
+                  if re.findall(r'0x[0-9a-fA-F]+',a)!=re.findall(r'0x[0-9a-fA-F]+',b): continue
+                  if re.search(r'thermal|freez|modem|security|cpu|freq|resource',a,re.I): continue
+                  candidate=candidate.replace(a,b,1)
+              if candidate!=original:
+                  if name.endswith('.xml'): ET.fromstring(candidate)
+                  else: json.loads(candidate)
+                  (out/(name+'.original')).write_text(original)
+                  (out/(name+'.candidate')).write_text(candidate)
+                  (out/(name+'.diff')).write_text(''.join(difflib.unified_diff(original.splitlines(True),candidate.splitlines(True))))
+                  (out/(name+'.sha256')).write_text(hashlib.sha256(original.encode()).hexdigest())
+                  count+=1
+              time.sleep(30)
+          (out/'STATUS.json').write_text(json.dumps({'candidate_files':count,'flash_approved':False,'manual_review_required':True}))
+          print('Candidate files:',count)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-targeted-power-repair
+          path: report
