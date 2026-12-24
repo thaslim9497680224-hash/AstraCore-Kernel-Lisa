@@ -45,6 +45,27 @@ jobs:
           (out/'STATUS.json').write_text(json.dumps({'counts':counts,'total':sum(counts.values()),'original_sha256':hashlib.sha256(original.encode()).hexdigest(),'candidate_sha256':hashlib.sha256(candidate.encode()).hexdigest(),'kernel_nodes_verified':False,'flash_approved':False,'manual_resource_mapping_review_required':True},indent=2))
           print('Candidate substitutions:',sum(counts.values()),'NOT FLASH APPROVED')
           PY
+      - name: Validate candidate scope and prepare reversible integration kit
+        run: |
+          python3 - <<'PY'
+          import pathlib as P,json,re,hashlib,xml.etree.ElementTree as E,zipfile
+          r=P.Path('report')
+          a=(r/'powerhint.xml.original').read_bytes()
+          b=(r/'powerhint.xml.candidate').read_bytes()
+          status=json.loads((r/'STATUS.json').read_text())
+          assert hashlib.sha256(a).hexdigest()==status['original_sha256']
+          assert hashlib.sha256(b).hexdigest()==status['candidate_sha256']
+          mapping={b'41820000':b'4183C000',b'41808000':b'41834000',b'4180C000':b'41838000',b'4300C000':b'43034000',b'43004000':b'43020000',b'43008000':b'43024000'}
+          expected,n=re.subn(rb'0x(41820000|41808000|4180C000|4300C000|43004000|43008000)\b',lambda m:b'0x'+mapping[m[1].upper()],a,flags=re.I)
+          assert expected==b and n==status['total']==33
+          E.fromstring(a); E.fromstring(b)
+          status.update({'exact_change_scope_verified':True,'rollback_original_verified':True,'kernel_nodes_verified':False,'flash_approved':False})
+          (r/'STATUS.json').write_text(json.dumps(status,indent=2))
+          (r/'README.txt').write_text('OFFLINE REVIEW KIT ONLY. Not a flashable ZIP. Original and candidate hashes verified; 33 exact substitutions. Original kernel node support and actual resource semantics require verification before installation.')
+          with zipfile.ZipFile(r/'AstraROM-power-review-kit.zip','w',zipfile.ZIP_DEFLATED) as z:
+              for name in ('powerhint.xml.original','powerhint.xml.candidate','powerhint.diff','resource-evidence.json','STATUS.json','README.txt'): z.write(r/name,name)
+          print('Exact candidate scope and rollback verified; runtime compatibility pending')
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
