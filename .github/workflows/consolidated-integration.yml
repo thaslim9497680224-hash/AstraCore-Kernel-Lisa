@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       mirror_url:
-        description: 'HTTPS direct link to uploaded Oxygen.zip (leave empty for original ROM)'
+        description: 'HTTPS direct link to uploaded Oxygen.zip (leave empty for compact boot reference)'
         required: false
         type: string
 permissions:
@@ -25,7 +25,7 @@ jobs:
           if [ -n "$MIRROR_URL" ]; then
             curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 3000 --output work/oxygen.zip -- "$MIRROR_URL"
           else
-            venv/bin/gdown 18Z2F6p6NIQ_VEk8u_bsmW43k3aAhHhub -O work/oxygen.zip
+            venv/bin/gdown 10iaVaNts6CZs5Gau4gKPfNT9cqtVIqtn -O work/oxygen.zip
           fi
           digest=$(sha256sum work/oxygen.zip | cut -d' ' -f1)
           case "$digest" in
