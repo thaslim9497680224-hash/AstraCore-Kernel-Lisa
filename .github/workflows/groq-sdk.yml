@@ -1,0 +1,24 @@
+name: Genesis Groq SDK verification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: python3 -m pip install groq
+      - name: Verify official SDK
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          from groq import Groq
+          client=Groq(timeout=30,max_retries=0)
+          ids=[m.id for m in client.models.list().data]
+          print('Available models:',ids)
+          model=next((m for m in ('openai/gpt-oss-120b','openai/gpt-oss-20b') if m in ids),None)
+          if not model: raise SystemExit('No preferred model available')
+          response=client.chat.completions.create(model=model,messages=[{'role':'user','content':'Reply with OK'}],max_completion_tokens=256)
+          print('Model:',model,'Response:',response.choices[0].message.content)
+          PY
