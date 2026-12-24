@@ -1,0 +1,68 @@
+name: Genesis power candidate recovery
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-existing-kernel-power-candidates-UNTESTED
+          github-token: ${{ github.token }}
+          run-id: 51595252413
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-existing-kernel-power-evidence
+          github-token: ${{ github.token }}
+          run-id: 51594320719
+          path: evidence
+      - name: Recover exact errors and request bounded edits
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import pathlib as P,json,os,urllib.request,urllib.error,xml.etree.ElementTree as E,difflib,re
+          for p in P.Path('previous').glob('*'):
+              if p.is_file():
+                  print(p.name, p.read_text(errors='replace')[:3000].replace(os.environ['GEMINI_API_KEY'],'[REDACTED]'))
+          count=0
+          for name in ('powerhint.xml','perfconfigstore.xml'):
+              p=P.Path('evidence')/name
+              if not p.exists(): continue
+              original=p.read_text()
+              context='\n'.join(q.read_text(errors='replace')[:10000] for q in P.Path('evidence/comparison').rglob('*') if q.is_file() and 'power' in str(q).lower())[:40000]
+              prompt='Return JSON object with edits array of objects old,new,reason. Each old must be an exact unique substring of original. Only propose small numeric tuning changes supported by comparison, no resource IDs, thermal, security, CPU limits, modem or service changes. Empty edits if unsupported. Original:\n'+original+'\nEvidence:\n'+context
+              try:
+                  req=urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',data=json.dumps({'contents':[{'parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json','maxOutputTokens':4096}}).encode(),headers={'x-goog-api-key':os.environ['GEMINI_API_KEY'],'Content-Type':'application/json'})
+                  with urllib.request.urlopen(req,timeout=300) as r: data=json.load(r)
+                  result=json.loads(data['candidates'][0]['content']['parts'][0]['text'])
+                  (P.Path('report')/(name+'.json')).write_text(json.dumps(result,indent=2))
+                  candidate=original
+                  for edit in result.get('edits',[])[:5]:
+                      old,new=edit['old'],edit['new']
+                      if not old or len(old)>300 or len(new)>300 or candidate.count(old)!=1: continue
+                      if re.sub(r'[0-9]+','N',old)!=re.sub(r'[0-9]+','N',new): continue
+                      candidate=candidate.replace(old,new,1)
+                  E.fromstring(candidate)
+                  if sorted(re.findall(r'0x[0-9a-fA-F]+',candidate))!=sorted(re.findall(r'0x[0-9a-fA-F]+',original)): raise ValueError('hex values changed')
+                  if candidate!=original:
+                      (P.Path('report')/(name+'.original')).write_text(original)
+                      (P.Path('report')/(name+'.candidate')).write_text(candidate)
+                      (P.Path('report')/(name+'.diff')).write_text(''.join(difflib.unified_diff(original.splitlines(True),candidate.splitlines(True))))
+                      count+=1
+              except Exception as e:
+                  print(name,type(e).__name__,str(e)[:200])
+                  (P.Path('report')/(name+'.error')).write_text(type(e).__name__+': '+str(e))
+          print('Candidates:',count,'Flash approved: false')
+          (P.Path('report')/'STATUS.json').write_text(json.dumps({'candidates':count,'flash_approved':False}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-bounded-power-edits
+          path: report
