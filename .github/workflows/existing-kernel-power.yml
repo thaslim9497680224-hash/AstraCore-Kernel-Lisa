@@ -1,0 +1,44 @@
+name: Genesis existing kernel power configuration comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-oxygen-module-abi
+          github-token: ${{ github.token }}
+          run-id: 51565077309
+          path: oxygen
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-consolidated-comparison
+          github-token: ${{ github.token }}
+          run-id: 51384340142
+          path: comparison
+      - name: Compare exact power configuration evidence
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import pathlib as P,hashlib,json
+          names={'powerhint.xml','perfconfigstore.xml','task_profiles.json'}
+          for p in P.Path('oxygen').rglob('*'):
+              if p.is_file() and p.name in names:
+                  (P.Path('report')/p.name).write_bytes(p.read_bytes())
+          for p in P.Path('comparison').rglob('*'):
+              if p.is_file() and any(s in str(p).lower() for s in ('power','thermal','connectivity')):
+                  print(str(p),p.stat().st_size)
+                  if p.stat().st_size<2000000:
+                      dest=P.Path('report/comparison')/p.relative_to('comparison')
+                      dest.parent.mkdir(parents=True,exist_ok=True)
+                      dest.write_bytes(p.read_bytes())
+          P.Path('report/STATUS.txt').write_text('Original kernel retained. No configuration change approved. Compare exact source and resource compatibility before patching.')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-existing-kernel-power-evidence
+          path: report
