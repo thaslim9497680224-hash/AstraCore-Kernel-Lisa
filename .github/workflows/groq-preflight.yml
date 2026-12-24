@@ -1,0 +1,33 @@
+name: Genesis Groq API preflight
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check API and structured output
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.error
+          key=os.environ.get('GROQ_API_KEY','').strip()
+          if not key: raise SystemExit('Missing GROQ_API_KEY')
+          def call(path,payload=None):
+              req=urllib.request.Request('https://api.groq.com/openai/v1/'+path,data=None if payload is None else json.dumps(payload).encode(),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
+              try:
+                  with urllib.request.urlopen(req,timeout=45) as r: return json.load(r)
+              except urllib.error.HTTPError as e:
+                  print('HTTP',e.code,e.read().decode(errors='replace').replace(key,'[REDACTED]')[:1500])
+                  raise SystemExit(1)
+          models=call('models')
+          ids=[m['id'] for m in models['data']]
+          print('Authentication passed; model available:', 'openai/gpt-oss-120b' in ids)
+          if 'openai/gpt-oss-120b' not in ids: raise SystemExit('Required model unavailable')
+          payload={'model':'openai/gpt-oss-120b','messages':[{'role':'user','content':'Return ok true as JSON.'}],'max_completion_tokens':256,'response_format':{'type':'json_schema','json_schema':{'name':'check','strict':True,'schema':{'type':'object','properties':{'ok':{'type':'boolean'}},'required':['ok'],'additionalProperties':False}}}}
+          result=json.loads(call('chat/completions',payload)['choices'][0]['message']['content'])
+          if result != {'ok':True}: raise SystemExit('Unexpected structured response')
+          print('Groq structured output passed')
+          PY
