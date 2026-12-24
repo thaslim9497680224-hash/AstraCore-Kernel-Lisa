@@ -1,6 +1,15 @@
 name: Genesis parallel AVB and module compatibility validation
 on:
   workflow_dispatch:
+    inputs:
+      rom_drive_id:
+        description: 'Google Drive file ID of your ZIP or 7z ROM archive'
+        required: true
+        type: string
+      archive_sha256:
+        description: 'Optional independently calculated archive SHA256'
+        required: false
+        type: string
 permissions:
   contents: read
   actions: read
@@ -66,7 +75,7 @@ jobs:
       - name: Install extraction tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y erofs-utils e2fsprogs file kmod android-sdk-libsparse-utils
+          sudo apt-get install -y erofs-utils e2fsprogs file kmod android-sdk-libsparse-utils p7zip-full
           mkdir -p work report
           python3 -m venv work/venv
           work/venv/bin/pip install 'gdown==7.0.0'
@@ -74,20 +83,37 @@ jobs:
           git -C work/lpunpack rev-parse HEAD > report/lpunpack-source.txt
           work/venv/bin/python work/lpunpack/lpunpack.py --help
           df -h . > report/disk-before.txt
-      - name: Download and verify identical archive
+      - name: Download and verify user ROM archive
+        env:
+          DRIVE_ID: ${{ inputs.rom_drive_id }}
+          EXPECTED_SHA: ${{ inputs.archive_sha256 }}
         run: |
           set -euo pipefail
+          [[ "$DRIVE_ID" =~ ^[A-Za-z0-9_-]+$ ]]
           python3 -c "import shutil; assert shutil.disk_usage('.').free > 45*1024**3"
-          work/venv/bin/gdown '18Z2F6p6NIQ_VEk8u_bsmW43k3aAhHhub' -O work/oxygen.zip
-          echo '49892f0ce7f1bac3cc50d7d1ce9a67a5c6f76c4324fb87d1224ff30ab5264355  work/oxygen.zip' | sha256sum -c -
+          work/venv/bin/gdown "$DRIVE_ID" -O work/rom.archive
+          sha256sum work/rom.archive | tee report/archive-sha256.txt
+          if [ -n "$EXPECTED_SHA" ]; then
+            [[ "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]]
+            echo "${EXPECTED_SHA,,}  work/rom.archive" | sha256sum -c -
+          fi
+          7z l -slt work/rom.archive > report/archive-inventory.txt
           python3 - <<'PY'
-          import zipfile,pathlib,shutil
-          with zipfile.ZipFile('work/oxygen.zip') as z:
-              for name in ['super','boot','vendor_boot','dtbo','modem','dsp','bluetooth']:
-                  with z.open('images/'+name+'.img') as src,open('work/'+name+'.img','wb') as dst:
-                      shutil.copyfileobj(src,dst,4*1024*1024)
+          import pathlib,subprocess,hashlib
+          lines=pathlib.Path('report/archive-inventory.txt').read_text().splitlines()
+          paths=[x[7:] for x in lines if x.startswith('Path = ')]
+          expected={'boot':'de963f31ada1e7a87e0436ba0c2632b6344ca6884275f57a282e068e1fba6b86','vendor_boot':'3e23f2dac9147a926b67ae9ffe98af8e81c4b0ba1194cf62ce47b226d5415a08','dtbo':'7149387978b0cbb4b3e1442e4072fd25c0e3ace1fd1066f0ff24ff8ffb1c7d42'}
+          for name in ('boot','vendor_boot','dtbo','super'):
+              matches=[x for x in paths if x.replace(chr(92),'/').split('/')[-1]==name+'.img']
+              if len(matches)!=1: raise SystemExit('Missing or ambiguous '+name)
+              target=pathlib.Path('work')/(name+'.img')
+              with target.open('wb') as out:
+                  subprocess.run(['7z','x','-so','-spd','work/rom.archive',matches[0]],stdout=out,check=True)
+              with target.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+              if name in expected and digest!=expected[name]: raise SystemExit('Original image mismatch: '+name)
+              print(name,digest)
           PY
-          rm work/oxygen.zip
+          rm work/rom.archive
           sha256sum work/*.img > report/partition-sha256.txt
           file work/*.img > report/partition-types.txt
       - name: Unpack dynamic partitions
