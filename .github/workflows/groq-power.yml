@@ -14,6 +14,7 @@ jobs:
           github-token: ${{ github.token }}
           run-id: 51594320719
           path: evidence
+      - run: python3 -m pip install groq==1.7.0
       - name: Generate bounded proposals
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
@@ -23,6 +24,8 @@ jobs:
           import os,json,urllib.request,urllib.error,time,pathlib as P,xml.etree.ElementTree as E
           key=os.environ['GROQ_API_KEY']
           if not key: raise SystemExit('Missing GROQ_API_KEY')
+          from groq import Groq, APIStatusError
+          client=Groq(api_key=key,timeout=120,max_retries=0)
           root=P.Path('evidence')
           report=P.Path('report')
           schema={'type':'object','properties':{'edits':{'type':'array','items':{'type':'object','properties':{'old':{'type':'string'},'new':{'type':'string'},'reason':{'type':'string'}},'required':['old','new','reason'],'additionalProperties':False}}},'required':['edits'],'additionalProperties':False}
@@ -30,10 +33,10 @@ jobs:
               payload={'model':'openai/gpt-oss-120b','messages':[{'role':'user','content':prompt}],'max_completion_tokens':1500,'response_format':{'type':'json_schema','json_schema':{'name':'power_edits','strict':True,'schema':schema}}}
               for i in range(4):
                   try:
-                      req=urllib.request.Request('https://api.groq.com/openai/v1/chat/completions',data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
-                      with urllib.request.urlopen(req,timeout=120) as r: return json.loads(json.load(r)['choices'][0]['message']['content'])
-                  except urllib.error.HTTPError as e:
-                      if e.code not in (429,500,502,503,504) or i==3: raise
+                      response=client.chat.completions.create(**payload)
+                      return json.loads(response.choices[0].message.content)
+                  except APIStatusError as e:
+                      if e.status_code not in (429,500,502,503,504) or i==3: raise
                       time.sleep(65)
           evidence='\n'.join(p.read_text(errors='replace') for p in root.rglob('differences.txt') if 'comparison-power' in str(p))
           errors=0
