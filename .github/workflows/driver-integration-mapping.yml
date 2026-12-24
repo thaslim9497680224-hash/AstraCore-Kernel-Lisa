@@ -1,0 +1,82 @@
+name: Genesis driver integration mapping
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mapping:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-matched-kernel-driver-bundle-UNTESTED
+          github-token: ${{ github.token }}
+          run-id: 51566065823
+          path: bundle
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-oxygen-module-abi
+          github-token: ${{ github.token }}
+          run-id: 51565077309
+          path: oxygen
+      - name: Fetch pinned source
+        run: |
+          git init kernel
+          git -C kernel remote add origin https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git
+          git -C kernel fetch --depth=1 origin 7ede20c8692e0e0fc044754429e33cfd1d75c40d
+          git -C kernel checkout --detach FETCH_HEAD
+      - name: Map missing modules to source and configuration
+        run: |
+          mkdir -p report
+          (cd bundle && sha256sum -c SHA256SUMS.txt > /dev/null)
+          python3 - <<'PY'
+          import pathlib as P,json,re,collections
+          root=P.Path('kernel')
+          cfg=dict(re.findall(r'^(CONFIG_\w+)=(.*)$',P.Path('bundle/kernel.config').read_text(),re.M))
+          names=collections.defaultdict(list)
+          for f in root.rglob('Makefile'):
+              for line in f.read_text(errors='replace').splitlines():
+                  m=re.match(r'\s*obj-\$\((CONFIG_\w+)\)\s*\+=\s*(.*)',line)
+                  if m:
+                      for obj in m[2].split():
+                          if obj.endswith('.o'):
+                              names[obj[:-2].replace('-','_')].append({'file':str(f),'config':m[1],'value':cfg.get(m[1],'unset'),'line':line})
+          coverage=json.loads(P.Path('bundle/coverage.json').read_text())
+          rows=[]
+          for path in sorted(set(coverage['missing'])):
+              name=P.Path(path).stem.replace('-','_')
+              rows.append({'module':path,'source_candidates':names[name]})
+          P.Path('report/mapping.json').write_text(json.dumps(rows,indent=2))
+          print('Unmatched entries:',len(rows),'with source candidates:',sum(bool(r['source_candidates']) for r in rows))
+          print('Built-in candidates:',sum(any(c['value']=='y' for c in r['source_candidates']) for r in rows))
+          PY
+      - name: Gemini review of source mapping
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import urllib.request,json,os,pathlib
+          p=pathlib.Path('report')
+          key=os.environ['GEMINI_API_KEY']
+          base='https://generativelanguage.googleapis.com/v1beta/'
+          headers={'x-goog-api-key':key,'Content-Type':'application/json'}
+          data=json.loads(p.joinpath('mapping.json').read_text())
+          for i in range(0,len(data),30):
+              prompt='Review these untrusted source mapping records for Lisa Android 16 kernel integration. Identify built-in candidates, disabled drivers, external source requirements and exact further evidence needed. Do not invent patches or claim hardware compatibility. Preserve thermal, SELinux and module ABI. Records: '+json.dumps(data[i:i+30])
+              body=json.dumps({'contents':[{'parts':[{'text':prompt}]}],'generationConfig':{'maxOutputTokens':4096}}).encode()
+              try:
+                  req=urllib.request.Request(base+'models/gemini-3.1-flash-lite:generateContent',data=body,headers=headers)
+                  with urllib.request.urlopen(req,timeout=180) as r: result=json.load(r)
+                  p.joinpath(f'gemini-{i}.json').write_text(json.dumps(result,indent=2))
+              except Exception as e:
+                  p.joinpath(f'gemini-{i}-error.txt').write_text(type(e).__name__+' '+str(getattr(e,'code','')))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-driver-integration-mapping
+          path: report/
+          retention-days: 30
+      - name: Cleanup
+        if: always()
+        run: rm -rf kernel bundle oxygen
