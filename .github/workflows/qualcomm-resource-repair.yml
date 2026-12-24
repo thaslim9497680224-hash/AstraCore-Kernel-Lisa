@@ -66,6 +66,37 @@ jobs:
               for name in ('powerhint.xml.original','powerhint.xml.candidate','powerhint.diff','resource-evidence.json','STATUS.json','README.txt'): z.write(r/name,name)
           print('Exact candidate scope and rollback verified; runtime compatibility pending')
           PY
+      - name: Prepare runtime compatibility gate and consolidated test checklist
+        run: |
+          cat > report/verify-oxygen-runtime.sh <<'SH'
+          #!/system/bin/sh
+          mkdir -p /sdcard/Output
+          {
+            date
+            getprop ro.product.device
+            getprop ro.build.display.id
+            getenforce
+            uname -a
+            sha256sum /vendor/etc/powerhint.xml
+            for d in /sys/class/devfreq/soc:qcom,cpu-cpu-llcc-bw /sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw; do
+              for n in sample_ms io_percent; do
+                p="$d/bw_hwmon/$n"
+                if [ -r "$p" ]; then echo "$p: $(cat "$p")"; else echo "MISSING $p"; fi
+              done
+              ls -l "$d/bw_hwmon"
+            done
+            dumpsys power
+            dumpsys thermalservice
+            dumpsys wifi
+            dumpsys tethering
+            dumpsys batterystats
+            dumpsys gfxinfo com.android.systemui
+            dumpsys sensorservice
+            dumpsys vibrator_manager
+            dumpsys usb
+          } > /sdcard/Output/output.txt 2>&1
+          SH
+          printf '%s\n' 'Run only on original OxygenOS with root, not LineageOS.' 'Read-only gate; no changes applied.' 'Hysteresis special-node implementation requires separate confirmation.' 'Test SIM standby, Wi-Fi, hotspot, postboot UI, haptics, brightness, sensors, USB, NFC, calls and charging before release.' > report/runtime-gate.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
