@@ -4,10 +4,12 @@ on:
     inputs:
       rom_drive_id:
         description: 'Google Drive file ID of your ZIP or 7z ROM archive'
+        default: '1bGX53dgnslbIpE8wkeuyOJNxFwHbaq7w'
         required: true
         type: string
       archive_sha256:
-        description: 'Optional independently calculated archive SHA256'
+        description: 'Original ROM SHA256 (clear only for a recompressed archive)'
+        default: '49892f0ce7f1bac3cc50d7d1ce9a67a5c6f76c4324fb87d1224ff30ab5264355'
         required: false
         type: string
 permissions:
