@@ -1,0 +1,78 @@
+name: Genesis dual path compatibility preparation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-matched-kernel-driver-bundle-UNTESTED
+          github-token: ${{ github.token }}
+          run-id: 51566065823
+          path: native
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-oxygen-module-abi
+          github-token: ${{ github.token }}
+          run-id: 51565077309
+          path: oxygen
+      - name: Inventory native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kmod
+          mkdir -p report
+          find native -name '*.ko' -print0 | while IFS= read -r -d '' f; do
+            printf '%s\t%s\t%s\n' "$f" "$(modinfo -F depends "$f")" "$(modinfo -F vermagic "$f")"
+          done > report/native-dependencies.tsv
+          find oxygen -type f > report/original-evidence-files.txt
+          test -s report/native-dependencies.tsv
+          echo 'Native kernel transplant remains blocked pending early boot and module ABI validation.' > report/STATUS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-native-dependency-evidence
+          path: report
+  original:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-integration-readiness
+          github-token: ${{ github.token }}
+          run-id: 51587528336
+          path: evidence
+      - name: Prepare rollback-safe runtime diagnostic
+        run: |
+          mkdir -p report
+          cat > report/astra-runtime-audit.sh <<'EOF'
+          #!/system/bin/sh
+          mkdir -p /sdcard/Output
+          exec > /sdcard/Output/output.txt 2>&1
+          date
+          id
+          getenforce
+          uname -a
+          getprop
+          for service in power thermalservice battery batterystats wifi tethering usb vibrator_manager sensorservice SurfaceFlinger; do
+            echo "===== $service ====="
+            timeout 25 dumpsys "$service"
+          done
+          cat /proc/modules
+          cat /sys/kernel/debug/wakeup_sources
+          cat /sys/power/suspend_stats/* 
+          for f in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor /sys/devices/system/cpu/cpufreq/policy*/scaling_min_freq /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq; do
+            echo "$f"; cat "$f"
+          done
+          ls -l /data/adb/modules
+          logcat -b all -d -t 4000
+          dmesg | tail -n 1500
+          EOF
+          bash -n report/astra-runtime-audit.sh
+          echo 'Read-only diagnostic; no partition or configuration changes. Review locally before sharing because logs may contain personal identifiers.' > report/STATUS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-original-kernel-runtime-audit
+          path: report
