@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       mirror_url:
-        description: 'Optional HTTPS mirror of the exact original ROM ZIP'
+        description: 'HTTPS direct link to uploaded Oxygen.zip (leave empty for original ROM)'
         required: false
         type: string
 permissions:
@@ -27,16 +27,23 @@ jobs:
           else
             venv/bin/gdown 18Z2F6p6NIQ_VEk8u_bsmW43k3aAhHhub -O work/oxygen.zip
           fi
-          echo '49892f0ce7f1bac3cc50d7d1ce9a67a5c6f76c4324fb87d1224ff30ab5264355  work/oxygen.zip' | sha256sum -c -
+          digest=$(sha256sum work/oxygen.zip | cut -d' ' -f1)
+          case "$digest" in
+            bea3535c40d7f5783703a74ee301d4b37000f6ac9c4aad6f4b6f21b101f64732|49892f0ce7f1bac3cc50d7d1ce9a67a5c6f76c4324fb87d1224ff30ab5264355) ;;
+            *) echo 'Unrecognized archive checksum'; exit 1 ;;
+          esac
           python3 - <<'PY'
           import zipfile,pathlib,struct,json,hashlib
           with zipfile.ZipFile('work/oxygen.zip') as z:
               for name in ('boot','vendor_boot','dtbo'):
-                  p='images/'+name+'.img'
+                  p=next((x for x in ('Oxygen/'+name+'.img','images/'+name+'.img') if x in z.namelist()),None)
+                  if p is None: raise SystemExit('Missing '+name)
                   with z.open(p) as f:
                       h=f.read(4096)
                       digest=hashlib.sha256(h)
                       for chunk in iter(lambda:f.read(1048576),b''): digest.update(chunk)
+                  expected={'boot':'de963f31ada1e7a87e0436ba0c2632b6344ca6884275f57a282e068e1fba6b86','vendor_boot':'3e23f2dac9147a926b67ae9ffe98af8e81c4b0ba1194cf62ce47b226d5415a08','dtbo':'7149387978b0cbb4b3e1442e4072fd25c0e3ace1fd1066f0ff24ff8ffb1c7d42'}
+                  if digest.hexdigest()!=expected[name]: raise SystemExit('Image checksum mismatch: '+name)
                   info={'name':p,'size':z.getinfo(p).file_size,'sha256':digest.hexdigest(),'magic':h[:8].hex()}
                   if name=='boot':
                       if h[:8]!=b'ANDROID!': raise SystemExit('Unexpected boot magic')
