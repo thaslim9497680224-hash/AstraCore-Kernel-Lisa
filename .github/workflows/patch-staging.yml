@@ -1,0 +1,59 @@
+name: Genesis autonomous patch staging
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-integration-readiness
+          github-token: ${{ github.token }}
+          run-id: 51587528336
+          path: evidence
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-oxygen-module-abi
+          github-token: ${{ github.token }}
+          run-id: 51565077309
+          path: oxygen
+      - name: Stage source-grounded configuration candidates
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import pathlib as P,json,urllib.request,os,time,hashlib
+          files=[]
+          for p in P.Path('oxygen').rglob('*'):
+              if p.is_file() and p.name in ('powerhint.xml','perfconfigstore.xml','task_profiles.json'):
+                  files.append(p)
+          if not files:
+              P.Path('report/STATUS.txt').write_text('BLOCKED: exact original configuration files not present in ABI artifact. No changes made.')
+          for i,p in enumerate(files[:12]):
+              original=p.read_text()
+              prompt='Review this exact original OxygenOS configuration for Xiaomi lisa. Return JSON with replacement (complete file or null) and rationale. Only propose evidence-supported minimal changes. Do not change thermal, security, charging, clock limits, or disable services. If evidence insufficient return null. File: '+str(p)+'\n'+original
+              req=urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',data=json.dumps({'contents':[{'parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json','maxOutputTokens':8192}}).encode(),headers={'x-goog-api-key':os.environ['GEMINI_API_KEY'],'Content-Type':'application/json'})
+              try:
+                  with urllib.request.urlopen(req,timeout=300) as r: response=json.load(r)
+                  proposal=json.loads(response['candidates'][0]['content']['parts'][0]['text'])
+                  P.Path(f'report/{i}-proposal.json').write_text(json.dumps({'path':str(p),'original_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'proposal':proposal,'approved':False},indent=2))
+                  replacement=proposal.get('replacement')
+                  if isinstance(replacement,str):
+                      if p.suffix=='.xml':
+                          import xml.etree.ElementTree as ET
+                          ET.fromstring(replacement)
+                      else: json.loads(replacement)
+                      P.Path(f'report/{i}-original.txt').write_text(original)
+                      P.Path(f'report/{i}-candidate.txt').write_text(replacement)
+              except Exception as e:
+                  P.Path(f'report/{i}-error.txt').write_text(type(e).__name__)
+          P.Path('report/FLASH_APPROVED.txt').write_text('false')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-staged-config-candidates
+          path: report
