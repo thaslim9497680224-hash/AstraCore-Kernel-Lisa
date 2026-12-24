@@ -1,0 +1,67 @@
+name: Genesis Groq power optimization
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  propose:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: genesis-existing-kernel-power-evidence
+          github-token: ${{ github.token }}
+          run-id: 51594320719
+          path: evidence
+      - name: Generate bounded proposals
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.error,time,pathlib as P,xml.etree.ElementTree as E
+          key=os.environ['GROQ_API_KEY']
+          if not key: raise SystemExit('Missing GROQ_API_KEY')
+          root=P.Path('evidence')
+          report=P.Path('report')
+          schema={'type':'object','properties':{'edits':{'type':'array','items':{'type':'object','properties':{'old':{'type':'string'},'new':{'type':'string'},'reason':{'type':'string'}},'required':['old','new','reason'],'additionalProperties':False}}},'required':['edits'],'additionalProperties':False}
+          def request(prompt):
+              payload={'model':'openai/gpt-oss-120b','messages':[{'role':'user','content':prompt}],'max_completion_tokens':1500,'response_format':{'type':'json_schema','json_schema':{'name':'power_edits','strict':True,'schema':schema}}}
+              for i in range(4):
+                  try:
+                      req=urllib.request.Request('https://api.groq.com/openai/v1/chat/completions',data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
+                      with urllib.request.urlopen(req,timeout=120) as r: return json.loads(json.load(r)['choices'][0]['message']['content'])
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (429,500,502,503,504) or i==3: raise
+                      time.sleep(65)
+          evidence='\n'.join(p.read_text(errors='replace') for p in root.rglob('differences.txt') if 'comparison-power' in str(p))
+          errors=0
+          total=0
+          for name in ('powerhint.xml','perfconfigstore.xml','task_profiles.json'):
+              p=root/name
+              original=p.read_text()
+              lines=original.splitlines(True)
+              for start in range(0,len(lines),100):
+                  chunk=''.join(lines[start:start+100])
+                  if len(chunk)>12000: continue
+                  relevant='\n'.join(x for x in evidence.splitlines() if x.startswith(('+','-')) and not x.startswith(('+++','---')))[:4000]
+                  prompt='Review this exact OxygenOS configuration excerpt against reference differences. Return only justified minimal edits with exact old and new strings and reason. Never change resource IDs, thermal, security, freezer, modem, CPU limits or service availability. Empty edits if unsupported. These are proposals only. File '+name+'\n'+chunk+'\nReference differences:\n'+relevant
+                  try:
+                      result=request(prompt)
+                      accepted=[e for e in result['edits'] if e['old'] and e['old']!=e['new'] and original.count(e['old'])==1 and e['old'] in chunk]
+                      (report/(name+'.'+str(start)+'.json')).write_text(json.dumps(accepted,indent=2))
+                      total+=len(accepted)
+                  except Exception as e:
+                      errors+=1
+                      (report/(name+'.'+str(start)+'.error')).write_text(type(e).__name__+': '+str(e))
+                  time.sleep(12)
+          (report/'STATUS.json').write_text(json.dumps({'proposals':total,'errors':errors,'flash_approved':False,'applied':False},indent=2))
+          print('Proposals:',total,'Errors:',errors)
+          if errors: raise SystemExit('Incomplete proposal generation')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-groq-power-proposals
+          path: report
