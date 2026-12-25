@@ -1,0 +1,72 @@
+name: Genesis consolidated repair evidence gate
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/consolidated-evidence.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {run: 51705432120, artifact: genesis-original-framework-reference, kind: framework}
+          - {run: 51614179227, artifact: genesis-qualcomm-resource-candidate, kind: power}
+          - {run: 51624948890, artifact: genesis-targeted-unified-repair-review, kind: repair}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.run }}
+          pattern: ${{ matrix.artifact }}
+          path: input
+          merge-multiple: true
+      - name: Validate evidence and inventory
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import pathlib,hashlib,json,zipfile,os
+          files=[]
+          for p in pathlib.Path('input').rglob('*'):
+              if not p.is_file(): continue
+              row={'path':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'size':p.stat().st_size}
+              if p.suffix in {'.jar','.zip'}:
+                  with zipfile.ZipFile(p) as z:
+                      assert z.testzip() is None
+                      row['members']=z.namelist()
+              if p.suffix=='.json':
+                  try: row['json']=json.loads(p.read_text())
+                  except ValueError: row['json_invalid']=True
+              files.append(row)
+          assert files, 'Missing evidence artifact'
+          pathlib.Path('report/evidence.json').write_text(json.dumps({'kind':os.environ['KIND'],'files':files,'flash_approved':False},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evidence-${{ matrix.kind }}
+          path: report
+  consolidate:
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: evidence-*
+          path: evidence
+      - run: |
+          python3 - <<'PY'
+          import pathlib,json
+          reports=[json.loads(p.read_text()) for p in pathlib.Path('evidence').rglob('evidence.json')]
+          assert len(reports)==3
+          pathlib.Path('gate.json').write_text(json.dumps({'reports':reports,'flash_approved':False,'blockers':['Historical replacement payload lineage must be established','Physical hardware and power validation required']},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-consolidated-evidence-gate
+          path: gate.json
