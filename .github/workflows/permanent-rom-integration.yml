@@ -1,0 +1,150 @@
+name: AstraROM Permanent ROM Integration and Build
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/permanent-rom-integration.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Install extraction tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils e2fsprogs file kmod android-sdk-libsparse-utils p7zip-full
+          mkdir -p work report
+          python3 -m venv work/venv
+          work/venv/bin/pip install 'gdown==7.0.0'
+          git clone --depth 1 https://github.com/unix3dgforce/lpunpack.git work/lpunpack
+          git -C work/lpunpack rev-parse HEAD > report/lpunpack-source.txt
+          work/venv/bin/python work/lpunpack/lpunpack.py --help
+          df -h . > report/disk-before.txt
+      - name: Download and verify user ROM archive
+        env:
+          DRIVE_ID: 1bGX53dgnslbIpE8wkeuyOJNxFwHbaq7w
+          EXPECTED_SHA: 49892f0ce7f1bac3cc50d7d1ce9a67a5c6f76c4324fb87d1224ff30ab5264355
+        run: |
+          set -euo pipefail
+          [[ "$DRIVE_ID" =~ ^[A-Za-z0-9_-]+$ ]]
+          python3 -c "import shutil; assert shutil.disk_usage('.').free > 45*1024**3"
+          work/venv/bin/gdown "$DRIVE_ID" -O work/rom.archive
+          sha256sum work/rom.archive | tee report/archive-sha256.txt
+          if [ -n "$EXPECTED_SHA" ]; then
+            [[ "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]]
+            echo "${EXPECTED_SHA,,}  work/rom.archive" | sha256sum -c -
+          fi
+          7z l -slt work/rom.archive > report/archive-inventory.txt
+          python3 - <<'PY'
+          import pathlib,subprocess,hashlib
+          lines=pathlib.Path('report/archive-inventory.txt').read_text().splitlines()
+          paths=[x[7:] for x in lines if x.startswith('Path = ')]
+          expected={'boot':'de963f31ada1e7a87e0436ba0c2632b6344ca6884275f57a282e068e1fba6b86','vendor_boot':'3e23f2dac9147a926b67ae9ffe98af8e81c4b0ba1194cf62ce47b226d5415a08','dtbo':'7149387978b0cbb4b3e1442e4072fd25c0e3ace1fd1066f0ff24ff8ffb1c7d42'}
+          for name in ('boot','vendor_boot','dtbo','super'):
+              matches=[x for x in paths if x.replace(chr(92),'/').split('/')[-1]==name+'.img']
+              if len(matches)!=1: raise SystemExit('Missing or ambiguous '+name)
+              target=pathlib.Path('work')/(name+'.img')
+              with target.open('wb') as out:
+                  subprocess.run(['7z','x','-so','-spd','work/rom.archive',matches[0]],stdout=out,check=True)
+              with target.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+              if name in expected and digest!=expected[name]: raise SystemExit('Original image mismatch: '+name)
+              print(name,digest)
+          PY
+          rm work/rom.archive
+          sha256sum work/*.img > report/partition-sha256.txt
+          file work/*.img > report/partition-types.txt
+      - name: Unpack dynamic partitions
+        run: |
+          set -euo pipefail
+          mkdir -p work/images
+          if [ "$(od -An -tx4 -N4 work/super.img | tr -d ' ')" = ed26ff3a ]; then
+            simg2img work/super.img work/super.raw
+            rm work/super.img
+          else
+            mv work/super.img work/super.raw
+          fi
+          work/venv/bin/python work/lpunpack/lpunpack.py work/super.raw work/images
+          rm work/super.raw
+          ls -lh work/images > report/logical-partitions.txt
+          for p in vendor vendor_dlkm odm system system_ext product; do
+            if [ ! -e "work/images/$p.img" ] && [ -s "work/images/${p}_a.img" ]; then mv "work/images/${p}_a.img" "work/images/$p.img"; fi
+          done
+      - name: Download pinned repair payload
+        run: |
+          set -euo pipefail
+          work/venv/bin/gdown 1a7F-0ZaSD5g4E-ChL3l1bGMT3jIIwLcU -O work/repairs.zip
+          echo '456d4f69b7aeda0bd55e78bbe64089e532faada31fbc1678dce8ea1b6b8af9c5  work/repairs.zip' | sha256sum -c -
+      - name: Integrate exact-base replacements into ext4 candidate images
+        run: |
+          mkdir -p report/candidates work/mount
+          sudo python3 - <<'PY'
+          import pathlib as P, zipfile, hashlib, json, subprocess as S, xml.etree.ElementTree as ET, os, shutil
+          root=P.Path('work/mount')
+          rows=[]
+          def digest(b): return hashlib.sha256(b).hexdigest()
+          def run(*a): return S.run(a,check=True)
+          with zipfile.ZipFile('work/repairs.zip') as z:
+              assert z.testzip() is None
+              manifest=json.loads(z.read('manifest.json'))
+              for part in ('vendor','system_ext','my_product'):
+                  entries=[r for r in manifest if r['path'].split('/')[0]==part and r['old_sha256']]
+                  image=next((p for p in [P.Path('work/images')/(part+'.img'),P.Path('work/images')/(part+'_a.img')] if p.is_file() and p.stat().st_size),None)
+                  if image is None:
+                      rows.extend(dict(path=r['path'],status='missing partition') for r in entries)
+                      continue
+                  kind=S.check_output(['blkid','-p','-s','TYPE','-o','value',str(image)],text=True).strip()
+                  if kind!='ext4':
+                      rows.extend(dict(path=r['path'],status='blocked: '+kind+' rebuild requires metadata-aware tooling') for r in entries)
+                      continue
+                  # Do not modify images carrying an AVB footer.
+                  with image.open('rb') as f:
+                      f.seek(-64,2)
+                      footer=f.read(4)
+                  if footer==b'AVBf':
+                      rows.extend(dict(path=r['path'],status='blocked: AVB footer') for r in entries)
+                      continue
+                  run('mount','-t','ext4','-o','loop,rw',str(image),str(root))
+                  changed=[]
+                  try:
+                      for r in entries:
+                          rel=r['path'].split('/',1)[1]
+                          p=root/rel
+                          b=z.read('staged-config/'+r['path'])
+                          assert digest(b)==r['new_sha256']
+                          if not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(root.resolve()) or digest(p.read_bytes())!=r['old_sha256']:
+                              rows.append(dict(path=r['path'],status='base mismatch'))
+                              continue
+                          if p.suffix=='.xml': ET.fromstring(b)
+                          elif p.suffix=='.json': json.loads(b)
+                          else: raise ValueError(rel)
+                          before=p.stat()
+                          attrs={k:os.getxattr(p,k) for k in os.listxattr(p)}
+                          with p.open('r+b') as f:
+                              f.write(b); f.truncate(); f.flush(); os.fsync(f.fileno())
+                          after=p.stat()
+                          assert (before.st_uid,before.st_gid,before.st_mode)==(after.st_uid,after.st_gid,after.st_mode)
+                          assert attrs=={k:os.getxattr(p,k) for k in os.listxattr(p)}
+                          assert digest(p.read_bytes())==r['new_sha256']
+                          changed.append(r['path'])
+                          rows.append(dict(path=r['path'],status='integrated into candidate'))
+                  finally:
+                      run('umount',str(root))
+                  if changed:
+                      run('e2fsck','-fn',str(image))
+                      shutil.move(image,P.Path('report/candidates')/(part+'.img'))
+              rows.extend(dict(path=r['path'],status='blocked: missing original hash') for r in manifest if not r['old_sha256'])
+          P.Path('report/integration.json').write_text(json.dumps({'files':rows,'flash_approved':False,'physical_validation':False},indent=2))
+          print(json.dumps(rows,indent=2))
+          PY
+          sudo chown -R "$(id -u):$(id -g)" report
+          find report/candidates -type f -exec sha256sum {} + > report/candidate-sha256.txt
+      - name: Upload non-flash-approved integration candidates
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: astrarom-permanent-integration-candidates
+          path: report/
+          retention-days: 7
