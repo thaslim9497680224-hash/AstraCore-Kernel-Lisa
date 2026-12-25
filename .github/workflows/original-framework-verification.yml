@@ -1,0 +1,147 @@
+name: Genesis original framework compatibility verification
+on:
+  workflow_dispatch:
+    inputs:
+      rom_drive_id:
+        description: 'Google Drive file ID of your ZIP or 7z ROM archive'
+        default: '1bGX53dgnslbIpE8wkeuyOJNxFwHbaq7w'
+        required: true
+        type: string
+      archive_sha256:
+        description: 'Original ROM SHA256 (clear only for a recompressed archive)'
+        default: '49892f0ce7f1bac3cc50d7d1ce9a67a5c6f76c4324fb87d1224ff30ab5264355'
+        required: false
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  framework:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Install extraction tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils e2fsprogs file kmod android-sdk-libsparse-utils p7zip-full
+          mkdir -p work report
+          python3 -m venv work/venv
+          work/venv/bin/pip install 'gdown==7.0.0'
+          git clone --depth 1 https://github.com/unix3dgforce/lpunpack.git work/lpunpack
+          git -C work/lpunpack rev-parse HEAD > report/lpunpack-source.txt
+          work/venv/bin/python work/lpunpack/lpunpack.py --help
+          df -h . > report/disk-before.txt
+      - name: Download and verify user ROM archive
+        env:
+          DRIVE_ID: ${{ inputs.rom_drive_id }}
+          EXPECTED_SHA: ${{ inputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$DRIVE_ID" =~ ^[A-Za-z0-9_-]+$ ]]
+          python3 -c "import shutil; assert shutil.disk_usage('.').free > 45*1024**3"
+          work/venv/bin/gdown "$DRIVE_ID" -O work/rom.archive
+          sha256sum work/rom.archive | tee report/archive-sha256.txt
+          if [ -n "$EXPECTED_SHA" ]; then
+            [[ "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]]
+            echo "${EXPECTED_SHA,,}  work/rom.archive" | sha256sum -c -
+          fi
+          7z l -slt work/rom.archive > report/archive-inventory.txt
+          python3 - <<'PY'
+          import pathlib,subprocess,hashlib
+          lines=pathlib.Path('report/archive-inventory.txt').read_text().splitlines()
+          paths=[x[7:] for x in lines if x.startswith('Path = ')]
+          expected={'boot':'de963f31ada1e7a87e0436ba0c2632b6344ca6884275f57a282e068e1fba6b86','vendor_boot':'3e23f2dac9147a926b67ae9ffe98af8e81c4b0ba1194cf62ce47b226d5415a08','dtbo':'7149387978b0cbb4b3e1442e4072fd25c0e3ace1fd1066f0ff24ff8ffb1c7d42'}
+          for name in ('boot','vendor_boot','dtbo','super'):
+              matches=[x for x in paths if x.replace(chr(92),'/').split('/')[-1]==name+'.img']
+              if len(matches)!=1: raise SystemExit('Missing or ambiguous '+name)
+              target=pathlib.Path('work')/(name+'.img')
+              with target.open('wb') as out:
+                  subprocess.run(['7z','x','-so','-spd','work/rom.archive',matches[0]],stdout=out,check=True)
+              with target.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+              if name in expected and digest!=expected[name]: raise SystemExit('Original image mismatch: '+name)
+              print(name,digest)
+          PY
+          rm work/rom.archive
+          sha256sum work/*.img > report/partition-sha256.txt
+          file work/*.img > report/partition-types.txt
+      - name: Unpack dynamic partitions
+        run: |
+          set -euo pipefail
+          mkdir -p work/images
+          if [ "$(od -An -tx4 -N4 work/super.img | tr -d ' ')" = ed26ff3a ]; then
+            simg2img work/super.img work/super.raw
+            rm work/super.img
+          else
+            mv work/super.img work/super.raw
+          fi
+          work/venv/bin/python work/lpunpack/lpunpack.py work/super.raw work/images
+          rm work/super.raw
+          ls -lh work/images > report/logical-partitions.txt
+          for p in vendor vendor_dlkm odm system system_ext product; do
+            if [ ! -e "work/images/$p.img" ] && [ -s "work/images/${p}_a.img" ]; then mv "work/images/${p}_a.img" "work/images/$p.img"; fi
+          done
+      - name: Extract exact framework and feature originals
+        run: |
+          set -euo pipefail
+          mkdir -p work/mount report/originals
+          for partition in system system_ext product odm vendor; do
+            image="work/images/$partition.img"
+            [ -s "$image" ] || continue
+            kind=$(blkid -p -s TYPE -o value "$image")
+            case "$kind" in
+              ext4) sudo mount -t ext4 -o loop,ro,noload "$image" work/mount ;;
+              erofs) sudo mount -t erofs -o loop,ro "$image" work/mount ;;
+              *) exit 1 ;;
+            esac
+            trap 'sudo umount work/mount || true' EXIT
+            sudo python3 - "$partition" <<'PY'
+          import pathlib,sys,shutil,hashlib,json,zipfile
+          root=pathlib.Path('work/mount')
+          names={'services.jar','oplus-services.jar','com.wannq.oplus_feature.xml','oplus.product.feature_multimedia_unique.xml'}
+          records=[]
+          for p in root.rglob('*'):
+              if p.is_symlink() or not p.is_file(): continue
+              if p.name not in names and not (p.name.startswith(('services.','oplus-services.')) and p.suffix in {'.art','.odex','.vdex','.fsv_meta'}): continue
+              rel=p.relative_to(root)
+              with p.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+              row={'partition':sys.argv[1],'path':str(rel),'sha256':digest,'size':p.stat().st_size}
+              if p.name in names:
+                  q=pathlib.Path('report/originals')/sys.argv[1]/rel
+                  q.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copyfile(p,q)
+                  if p.suffix=='.jar':
+                      with zipfile.ZipFile(q) as z:
+                          row['jar_crc_ok']=z.testzip() is None
+                          row['dex_members']=[n for n in z.namelist() if n.endswith('.dex')]
+              records.append(row)
+          pathlib.Path('report/'+sys.argv[1]+'-framework.json').write_text(json.dumps(records,indent=2))
+          PY
+            sudo umount work/mount
+            trap - EXIT
+          done
+          sudo chown -R "$(id -u):$(id -g)" report
+          python3 - <<'PY'
+          import pathlib,json
+          rows=[r for p in pathlib.Path('report').glob('*-framework.json') for r in json.loads(p.read_text())]
+          expected={'services.jar':'554a1e73538af06adf7d2392dd88a90c511702e7160876b5081ecfc4243a93e1','oplus-services.jar':'58656d58d9dea9680b30ae400f9d09de524d4fa8e73d6412c164852b19cedb8f'}
+          for r in rows:
+              n=pathlib.Path(r['path']).name
+              if n in expected: r['matches_historical_live_hash']=r['sha256']==expected[n]
+          names={pathlib.Path(r['path']).name for r in rows}
+          missing=sorted({'services.jar','oplus-services.jar','com.wannq.oplus_feature.xml','oplus.product.feature_multimedia_unique.xml'}-names)
+          result={'files':rows,'missing':missing,'flash_approved':False}
+          pathlib.Path('report/verification.json').write_text(json.dumps(result,indent=2))
+          print('Missing:',missing)
+          assert not missing
+          PY
+      - name: Cleanup
+        if: always()
+        run: |
+          if mountpoint -q work/mount; then sudo umount work/mount; fi
+          sudo rm -rf work
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: genesis-original-framework-reference
+          path: report/
+          retention-days: 30
